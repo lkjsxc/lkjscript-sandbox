@@ -10,8 +10,9 @@ import subprocess
 import sys
 import time
 
-USAGE_LOG = "/home/coder/.local/state/crew-m3/reports/lkjlm/mistral-usage.md"
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Local, untracked default; override with LKJLM_MISTRAL_USAGE_LOG.
+USAGE_LOG = os.environ.get("LKJLM_MISTRAL_USAGE_LOG", os.path.join(REPO_ROOT, ".cache", "mistral-usage.md"))
 DEFAULT_SESSION_ROOT = os.path.join(REPO_ROOT, ".cache", "pi-sessions")
 
 

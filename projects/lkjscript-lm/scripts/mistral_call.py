@@ -7,8 +7,10 @@ import os
 import subprocess
 import sys
 
-USAGE_LOG = "/home/coder/.local/state/crew-m3/reports/lkjlm/mistral-usage.md"
-SESSION_DIR = "/home/coder/workspace/lkjlm/.cache/pi-sessions"
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Local, untracked defaults; override with LKJLM_MISTRAL_USAGE_LOG / LKJLM_PI_SESSIONS.
+USAGE_LOG = os.environ.get("LKJLM_MISTRAL_USAGE_LOG", os.path.join(PROJECT_ROOT, ".cache", "mistral-usage.md"))
+SESSION_DIR = os.environ.get("LKJLM_PI_SESSIONS", os.path.join(PROJECT_ROOT, ".cache", "pi-sessions"))
 
 
 def next_call_index() -> int:
@@ -121,6 +123,7 @@ def main():
     idx = next_call_index()
     clean_purpose = args.purpose.replace("|", "/").replace("\n", " ")
     row = f"| {idx} | {ts} | `{args.model}` | {args.thinking} | {clean_purpose} | {in_tok} | {out_tok} | {tot_tok} | {dur_ms} | {status} |\n"
+    os.makedirs(os.path.dirname(USAGE_LOG), exist_ok=True)
     with open(USAGE_LOG, "a", encoding="utf-8") as uf:
         uf.write(row)
 

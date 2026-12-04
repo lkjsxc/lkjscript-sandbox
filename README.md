@@ -2,7 +2,7 @@
 
 A monorepo for applications, games, and experiments built with [lkjscript](https://github.com/lkjsxc/lkjscript).
 
-This is a home for multiple independent projects, not another copy of the language implementation. Each project owns its source, runtime version, dependencies, tests, and local data. Traffic City is the first project; new projects can be added alongside it without adopting its build tools.
+This is a home for multiple independent projects, not another copy of the language implementation. Each project owns its source, runtime version, dependencies, tests, and local data. Traffic City is the first project, and [lkjscript-lm](projects/lkjscript-lm/) was imported with its history; new projects can be added alongside it without adopting its build tools.
 
 ## Projects
 
@@ -10,11 +10,13 @@ This is a home for multiple independent projects, not another copy of the langua
 | --- | --- | --- |
 | [Traffic City](projects/traffic-city/) | Browser city builder with native traffic, rail, economy, and persistence | lkjscript 0.1.77 |
 | [lkjsns](projects/lkjsns/) | Native community app with query search, private tagged Drive, and bounded 256 MiB media | lkjscript 0.1.89 |
+| [lkjscript-lm](projects/lkjscript-lm/) | Experiment: tiny nGPT + Muon language model, e-means curation, and a confined agent, all in lkjscript (round one measured; round-two study planned) | lkjscript gen-2 `449caebb3` |
 
 ## Layout
 
 ```text
 projects/
+  lkjscript-lm/       # Pure-lkjscript LM experiment (src/, scripts/, docs/, fixtures/)
   traffic-city/       # First independent project
     src/              # lkjscript declaration proposals
     web/              # Browser presentation and input
@@ -51,6 +53,16 @@ Open **http://127.0.0.1:19140/?session_port=19141**. Stop the foreground launche
 ```
 
 Builds, installed tools, test evidence, and local saves are ignored by Git. A fresh clone starts with a fresh city store. This repository does not deploy or change an existing hosted preview.
+
+## Run lkjscript-lm
+
+```sh
+./sandbox lkjscript-lm setup
+./sandbox lkjscript-lm check
+./sandbox lkjscript-lm test
+```
+
+Needs `git`, `curl`, `sha256sum`, and Python 3 with NumPy; it fetches the pinned lkjscript at runtime. `./sandbox lkjscript-lm run` is a long, CPU-heavy reproduction; see the [project README](projects/lkjscript-lm/README.md) for status and limits.
 
 ## Add another project
 
