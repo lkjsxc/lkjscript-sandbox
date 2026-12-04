@@ -2,14 +2,28 @@
 //!
 //! Capabilities:
 //! - `out`: Stdout for live progress
-//! - `args`: Arguments (`<train_file> <ckpt_out> <log_csv> <use_muon:0|1> <steps> <batch_size> <seed>`)
-//! - `datadir`: Directory containing training file & `val_balanced.tsv`
+//! - `args`: Arguments (`<train_file> <ckpt_out> <log_csv> <use_muon:0|1> <steps> <batch_size> <seed> [mem_mode:0|1] [model_scale:small|medium|large]`)
+//! - `datadir`: Directory containing training file, `val_balanced.tsv`, and `memory_bank.tsv`
 //! - `outdir`: Directory where checkpoints and loss CSV curves are written
 //! - `clock`: Clock for exact wall-time measurement
+//!
+//! Upgrades over the base loop:
+//! - Exact FLOPs accounting (`mflops` column in CSV + stdout progress lines).
+//! - Configurable model scale (`small`/`medium`/`large`), all with `max_seq_len=224`.
+//! - Optional `e-means` quantized episodic-memory-augmented training (`mem_mode=1`):
+//!   memory-bank queries are embedded onto S^{31} and quantized into k=8 spherical
+//!   centroids via `emeans::train_emeans` (same config as `src/agent.lkj`); each cluster
+//!   medoid trace becomes an `EX:\n<medoid>\n---\n` exemplar prefix prepended (with
+//!   prefix-masked targets) to ~50% of the `Q: ...` training docs.
 
 mod math;
 mod tokenizer;
 mod model;
+mod emeans;
+
+const MEM_D: usize = 32usize;      // episodic-memory embedding dim (S^{31})
+const MEM_K: usize = 8usize;       // e-means centroids for episodic memory
+const MASK_TOK: usize = 999999usize; // >= vocab_size sentinel masking targets in model::forward/backward_accum
 
 fn unescape_line(raw: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
@@ -27,12 +41,34 @@ fn unescape_line(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn load_plain_docs(dir: &mut Directory, name: &str, max_len: usize) -> Vec<Vec<usize>> {
+fn copy_bytes(src: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0usize;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1usize;
+    }
+    out
+}
+
+fn push_str_bytes(out: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    let mut i: usize = 0usize;
+    while i < b.len() {
+        out.push(b[i]);
+        i += 1usize;
+    }
+}
+
+/// Load plain-text training docs (one escaped doc per line).
+/// Returns (raw document bytes, encoded token docs truncated to max_len+1).
+fn load_plain_docs(dir: &mut Directory, name: &str, max_len: usize) -> (Vec<Vec<u8>>, Vec<Vec<usize>>) {
     let mut f = match dir.open(name) {
         Ok(file) => file,
         Err(_) => panic!("failed to open train file"),
     };
     let bytes = f.read_to_end().unwrap();
+    let mut raws: Vec<Vec<u8>> = Vec::new();
     let mut docs: Vec<Vec<usize>> = Vec::new();
     let mut start: usize = 0usize;
     let mut i: usize = 0usize;
@@ -45,6 +81,7 @@ fn load_plain_docs(dir: &mut Directory, name: &str, max_len: usize) -> Vec<Vec<u
                     toks.truncate(max_len + 1usize);
                 }
                 if toks.len() >= 3usize {
+                    raws.push(copy_bytes(&raw));
                     docs.push(toks);
                 }
             }
@@ -52,7 +89,7 @@ fn load_plain_docs(dir: &mut Directory, name: &str, max_len: usize) -> Vec<Vec<u
         }
         i += 1usize;
     }
-    docs
+    (raws, docs)
 }
 
 fn domain_id(dom: &[u8]) -> usize {
@@ -66,6 +103,7 @@ fn domain_id(dom: &[u8]) -> usize {
 struct ValSet {
     docs: Vec<Vec<usize>>,
     domains: Vec<usize>,
+    raws: Vec<Vec<u8>>,
 }
 
 fn load_val_tsv(dir: &mut Directory, name: &str, max_len: usize) -> ValSet {
@@ -76,6 +114,7 @@ fn load_val_tsv(dir: &mut Directory, name: &str, max_len: usize) -> ValSet {
     let bytes = f.read_to_end().unwrap();
     let mut docs: Vec<Vec<usize>> = Vec::new();
     let mut domains: Vec<usize> = Vec::new();
+    let mut raws: Vec<Vec<u8>> = Vec::new();
     let mut start: usize = 0usize;
     let mut i: usize = 0usize;
     while i <= bytes.len() {
@@ -95,6 +134,7 @@ fn load_val_tsv(dir: &mut Directory, name: &str, max_len: usize) -> ValSet {
                         toks.truncate(max_len + 1usize);
                     }
                     if toks.len() >= 3usize {
+                        raws.push(copy_bytes(&raw));
                         docs.push(toks);
                         domains.push(dom);
                     }
@@ -104,7 +144,7 @@ fn load_val_tsv(dir: &mut Directory, name: &str, max_len: usize) -> ValSet {
         }
         i += 1usize;
     }
-    ValSet { docs, domains }
+    ValSet { docs, domains, raws }
 }
 
 fn eval_val_loss(m: &model::ModelParams, val: &ValSet, max_eval: usize) -> (f64, Vec<f64>) {
@@ -138,6 +178,259 @@ fn eval_val_loss(m: &model::ModelParams, val: &ValSet, max_eval: usize) -> (f64,
     (mean, per_dom)
 }
 
+// ---------------- Exact FLOPs accounting ----------------
+
+/// FLOPs (in MFLOPs) of one sequence training step (forward + backward) of length `t_len`.
+/// Linear fwd+bwd = 6 FLOPs/MAC (fwd + dx + dw); causal attention fwd+bwd = 3 * t^2 * d per layer.
+fn seq_train_mflops(cfg: &model::ModelConfig, t_len: usize) -> f64 {
+    let d = cfg.d_model as f64;
+    let ff = cfg.d_ff as f64;
+    let nl = cfg.n_layers as f64;
+    let v = cfg.vocab_size as f64;
+    let t = t_len as f64;
+    let lin = 6.0f64 * t * (nl * (4.0f64 * d * d + 3.0f64 * d * ff) + d * v);
+    let attn = 3.0f64 * nl * t * t * d;
+    (lin + attn) / 1e6f64
+}
+
+/// FLOPs (in MFLOPs) of one Muon optimizer step: per layer, 5 Newton-Schulz iterations on
+/// 4 matrices of d x d (5 * d^3 FLOPs/iter each) and 3 matrices of ff x d
+/// (3 * ff * d^2 + 2 * d^3 FLOPs/iter each, assuming ff >= d).
+fn muon_step_mflops(cfg: &model::ModelConfig) -> f64 {
+    let d = cfg.d_model as f64;
+    let ff = cfg.d_ff as f64;
+    let nl = cfg.n_layers as f64;
+    nl * 5.0f64 * (4.0f64 * 5.0f64 * d * d * d + 3.0f64 * (3.0f64 * ff * d * d + 2.0f64 * d * d * d)) / 1e6f64
+}
+
+// ---------------- E-means quantized episodic memory ----------------
+
+struct MemoryItem {
+    query: Vec<u8>,
+    trace: Vec<u8>,
+}
+
+/// Load `memory_bank.tsv` (format: `<domain>\t<escaped_query>\t<escaped_trace>\n`,
+/// same parsing as `src/agent.lkj`).
+fn load_memory_bank(dir: &mut Directory, name: &str) -> Vec<MemoryItem> {
+    let mut f = match dir.open(name) {
+        Ok(file) => file,
+        Err(_) => panic!("failed to open memory bank"),
+    };
+    let bytes = f.read_to_end().unwrap();
+    let mut items: Vec<MemoryItem> = Vec::new();
+    let mut start: usize = 0usize;
+    let mut i: usize = 0usize;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'\n' {
+            if i > start {
+                let lb = &bytes[start..i];
+                let mut tabs: Vec<usize> = Vec::new();
+                let mut k: usize = 0usize;
+                while k < lb.len() {
+                    if lb[k] == b'\t' { tabs.push(k); }
+                    k += 1usize;
+                }
+                if tabs.len() >= 2usize {
+                    let q_raw = unescape_line(&lb[tabs[0usize] + 1usize..tabs[1usize]]);
+                    let t_raw = unescape_line(&lb[tabs[1usize] + 1usize..lb.len()]);
+                    items.push(MemoryItem { query: q_raw, trace: t_raw });
+                }
+            }
+            start = i + 1usize;
+        }
+        i += 1usize;
+    }
+    items
+}
+
+/// Nearest e-means centroid (max cosine dot) to embedding `emb`.
+fn nearest_centroid(emb: &[f32], centroids: &[f32], k: usize, d: usize) -> usize {
+    let mut best_c: usize = 0usize;
+    let mut best_sim: f32 = -1e30f32;
+    let mut c: usize = 0usize;
+    while c < k {
+        let off = c * d;
+        let mut dot: f32 = 0.0f32;
+        let mut j: usize = 0usize;
+        while j < d {
+            dot += emb[j] * centroids[off + j];
+            j += 1usize;
+        }
+        if dot > best_sim {
+            best_sim = dot;
+            best_c = c;
+        }
+        c += 1usize;
+    }
+    best_c
+}
+
+/// Quantize the memory bank into k=8 spherical e-means centroids (exact same config as
+/// `src/agent.lkj`) and pick each cluster's medoid trace as the exemplar prototype.
+/// Returns (centroids, proto_traces[c] = raw trace bytes of cluster c's medoid).
+fn build_episodic_memory(dir: &mut Directory) -> (Vec<f32>, Vec<Vec<u8>>, f64, usize) {
+    let items = load_memory_bank(dir, "memory_bank.tsv");
+    let mem_d: usize = MEM_D;
+    let mem_k: usize = MEM_K;
+    let mem_n = items.len();
+    let mut mem_emb: Vec<f32> = vec![0.0f32; mem_n * mem_d];
+    let mut mi: usize = 0usize;
+    while mi < mem_n {
+        let v = tokenizer::embed_text_sphere(&items[mi].query, mem_d);
+        let mut j: usize = 0usize;
+        while j < mem_d { mem_emb[mi * mem_d + j] = v[j]; j += 1usize; }
+        mi += 1usize;
+    }
+    let em_cfg = emeans::EmeansConfig {
+        d: mem_d,
+        k: mem_k,
+        nepochs: 5.0f64,
+        batch_size: 16usize,
+        alpha0: 0.0f64,
+        batch_law: emeans::BATCH_LAW_THROUGHPUT,
+        revival_mode: emeans::REVIVAL_COST,
+        unused_threshold: emeans::UNUSED_THRESHOLD_DEFAULT,
+        spherical: true,
+        closing_handover: true,
+        seed: 777u64,
+    };
+    let empty_f32: Vec<f32> = Vec::new();
+    let empty_perms: Vec<Vec<usize>> = Vec::new();
+    let empty_f64: Vec<f64> = Vec::new();
+    let em_res = emeans::train_emeans(&em_cfg, &mem_emb, mem_n, &empty_f32, &empty_f32, &empty_perms, &empty_f64);
+    let (em_mse, mem_assign) = emeans::evaluate_mse(&mem_emb, mem_n, &em_res.centroids, mem_k, mem_d, true);
+
+    // Medoid per cluster: member with max dot to centroid c; empty cluster -> global max dot.
+    let mut proto_traces: Vec<Vec<u8>> = Vec::new();
+    let mut c: usize = 0usize;
+    while c < mem_k {
+        let coff = c * mem_d;
+        let mut best_dot: f32 = -1e30f32;
+        let mut best_item: usize = 0usize;
+        let mut found: bool = false;
+        let mut mi: usize = 0usize;
+        while mi < mem_n {
+            if mem_assign[mi] == c {
+                let mut dot: f32 = 0.0f32;
+                let mut j: usize = 0usize;
+                while j < mem_d {
+                    dot += mem_emb[mi * mem_d + j] * em_res.centroids[coff + j];
+                    j += 1usize;
+                }
+                if !found || dot > best_dot {
+                    best_dot = dot;
+                    best_item = mi;
+                    found = true;
+                }
+            }
+            mi += 1usize;
+        }
+        if !found {
+            let mut mi2: usize = 0usize;
+            while mi2 < mem_n {
+                let mut dot: f32 = 0.0f32;
+                let mut j: usize = 0usize;
+                while j < mem_d {
+                    dot += mem_emb[mi2 * mem_d + j] * em_res.centroids[coff + j];
+                    j += 1usize;
+                }
+                if mi2 == 0usize || dot > best_dot {
+                    best_dot = dot;
+                    best_item = mi2;
+                }
+                mi2 += 1usize;
+            }
+        }
+        proto_traces.push(copy_bytes(&items[best_item].trace));
+        c += 1usize;
+    }
+    (em_res.centroids, proto_traces, em_mse, mem_n)
+}
+
+/// Build an episodic-memory-prefixed sequence for a raw doc:
+/// `full = b"EX:\n" + proto_traces[best_c] + b"\n---\n" + raw`, encoded and truncated to
+/// max_seq+1. Returns (tokens, targets, prefix_len) where targets[ti] = MASK_TOK for
+/// ti < prefix_len (loss only on the target trace starting at `Q:`).
+fn build_mem_seq(raw: &[u8], centroids: &[f32], proto_traces: &[Vec<u8>], max_seq: usize) -> (Vec<usize>, Vec<usize>, usize) {
+    // Query = first line of raw (the `Q: ...` line) when present, else the whole doc.
+    let mut query: &[u8] = &raw[0usize..raw.len()];
+    if raw.len() >= 3usize && raw[0usize] == b'Q' && raw[1usize] == b':' && raw[2usize] == b' ' {
+        let mut qend: usize = raw.len();
+        let mut i: usize = 0usize;
+        while i < raw.len() {
+            if raw[i] == b'\n' { qend = i; break; }
+            i += 1usize;
+        }
+        query = &raw[0usize..qend];
+    }
+    let q_emb = tokenizer::embed_text_sphere(query, MEM_D);
+    let best_c = nearest_centroid(&q_emb, centroids, MEM_K, MEM_D);
+
+    let mut prefix: Vec<u8> = Vec::new();
+    push_str_bytes(&mut prefix, "EX:\n");
+    let pt = &proto_traces[best_c];
+    let mut i: usize = 0usize;
+    while i < pt.len() { prefix.push(pt[i]); i += 1usize; }
+    push_str_bytes(&mut prefix, "\n---\n");
+
+    let mut full: Vec<u8> = Vec::new();
+    let mut i: usize = 0usize;
+    while i < prefix.len() { full.push(prefix[i]); i += 1usize; }
+    let mut i: usize = 0usize;
+    while i < raw.len() { full.push(raw[i]); i += 1usize; }
+
+    let mut toks = tokenizer::encode_bytes(&full, true, true);
+    if toks.len() > max_seq + 1usize {
+        toks.truncate(max_seq + 1usize);
+    }
+    let prefix_tok_len = tokenizer::encode_bytes(&prefix, false, false).len();
+    let t_len = toks.len() - 1usize;
+    let mut targets: Vec<usize> = Vec::new();
+    let mut ti: usize = 0usize;
+    while ti < t_len {
+        if ti < prefix_tok_len { targets.push(MASK_TOK); } else { targets.push(toks[ti + 1usize]); }
+        ti += 1usize;
+    }
+    (toks, targets, prefix_tok_len)
+}
+
+/// Evaluate all tool docs (domains 1..4, skipping prose domain 0) of the val set with the
+/// e-means `EX:\n<medoid>\n---\n` prefix and prefix-masked targets.
+/// Returns (mean loss, per-domain losses [calc, kv, read_file, multi_tool]).
+fn eval_val_mem(m: &model::ModelParams, val: &ValSet, centroids: &[f32], proto_traces: &[Vec<u8>], max_seq: usize) -> (f64, Vec<f64>) {
+    let mut total_loss: f64 = 0.0f64;
+    let mut total_n: usize = 0usize;
+    let mut dom_loss: Vec<f64> = vec![0.0f64; 4usize];
+    let mut dom_n: Vec<usize> = vec![0usize; 4usize];
+    let mut idx: usize = 0usize;
+    while idx < val.docs.len() {
+        let dm = val.domains[idx];
+        if dm >= 1usize && dm <= 4usize {
+            let raw = &val.raws[idx];
+            let (toks, targets, _plen) = build_mem_seq(raw, centroids, proto_traces, max_seq);
+            let t_len = toks.len() - 1usize;
+            let (loss, _) = model::forward(m, &toks[0usize..t_len], &targets);
+            total_loss += loss;
+            total_n += 1usize;
+            let d4 = dm - 1usize;
+            dom_loss[d4] = dom_loss[d4] + loss;
+            dom_n[d4] = dom_n[d4] + 1usize;
+        }
+        idx += 1usize;
+    }
+    let mut per_dom: Vec<f64> = vec![0.0f64; 4usize];
+    let mut d: usize = 0usize;
+    while d < 4usize {
+        if dom_n[d] > 0usize {
+            per_dom[d] = dom_loss[d] / (dom_n[d] as f64);
+        }
+        d += 1usize;
+    }
+    let mean = if total_n > 0usize { total_loss / (total_n as f64) } else { 0.0f64 };
+    (mean, per_dom)
+}
+
 fn parse_usize_arg(raw: &[u8]) -> usize {
     let s = std::str::from_utf8(raw).unwrap();
     s.parse::<usize>().unwrap()
@@ -150,7 +443,7 @@ fn arg_str(raw: &[u8]) -> String {
 pub fn main(mut out: Stdout, mut args_cap: Arguments, mut datadir: Directory, mut outdir: Directory, mut clock: Clock) {
     let argv = args_cap.args();
     if argv.len() < 7usize {
-        out.write("usage: train <train_file> <ckpt_out> <log_csv> <use_muon:0|1> <steps> <batch_size> <seed>\n".as_bytes());
+        out.write("usage: train <train_file> <ckpt_out> <log_csv> <use_muon:0|1> <steps> <batch_size> <seed> [mem_mode:0|1] [model_scale:small|medium|large]\n".as_bytes());
         return;
     }
     let train_name = arg_str(&argv[0usize]);
@@ -160,25 +453,59 @@ pub fn main(mut out: Stdout, mut args_cap: Arguments, mut datadir: Directory, mu
     let total_steps = parse_usize_arg(&argv[4usize]);
     let batch_size = parse_usize_arg(&argv[5usize]);
     let seed = parse_usize_arg(&argv[6usize]) as u64;
+    let mem_mode: usize = if argv.len() > 7usize { parse_usize_arg(&argv[7usize]) } else { 0usize };
+    let scale = if argv.len() > 8usize { arg_str(&argv[8usize]) } else { "small".to_string() };
 
-    let cfg = model::ModelConfig {
+    let mut cfg = model::ModelConfig {
         vocab_size: tokenizer::VOCAB_SIZE,
         d_model: 96usize,
         n_layers: 3usize,
         n_heads: 4usize,
         d_ff: 192usize,
-        max_seq_len: 112usize,
+        max_seq_len: 224usize,
     };
+    if scale.as_str() == "medium" {
+        cfg = model::ModelConfig {
+            vocab_size: tokenizer::VOCAB_SIZE,
+            d_model: 144usize,
+            n_layers: 4usize,
+            n_heads: 6usize,
+            d_ff: 288usize,
+            max_seq_len: 224usize,
+        };
+    } else if scale.as_str() == "large" {
+        cfg = model::ModelConfig {
+            vocab_size: tokenizer::VOCAB_SIZE,
+            d_model: 192usize,
+            n_layers: 4usize,
+            n_heads: 6usize,
+            d_ff: 384usize,
+            max_seq_len: 224usize,
+        };
+    }
     let n_params = cfg.param_count();
     let max_seq = cfg.max_seq_len;
 
-    let train_docs = load_plain_docs(&mut datadir, train_name.as_str(), max_seq);
+    let (train_raw, train_docs) = load_plain_docs(&mut datadir, train_name.as_str(), max_seq);
     let val_set = load_val_tsv(&mut datadir, "val_balanced.tsv", max_seq);
     let n_train = train_docs.len();
     let n_val = val_set.docs.len();
+
+    // E-means quantized episodic memory (only when mem_mode != 0)
+    let mut mem_centroids: Vec<f32> = Vec::new();
+    let mut proto_traces: Vec<Vec<u8>> = Vec::new();
+    if mem_mode != 0usize {
+        let (cents, protos, em_mse, mem_n) = build_episodic_memory(&mut datadir);
+        mem_centroids = cents;
+        proto_traces = protos;
+        let mse_s = math::fmt_f64(em_mse, 6usize);
+        let mem_msg = format!("[train] episodic memory: items={mem_n} k={MEM_K} d={MEM_D} emeans_mse={mse_s}\n");
+        out.write(mem_msg.as_bytes());
+    }
+
     let opt_label = if use_muon { "Muon+AdamW" } else { "AdamW" };
     let hdr = format!(
-        "[train] file={train_name} opt={opt_label} params={n_params} steps={total_steps} batch={batch_size} seed={seed} n_train={n_train} n_val={n_val}\n"
+        "[train] file={train_name} opt={opt_label} scale={scale} mem_mode={mem_mode} params={n_params} steps={total_steps} batch={batch_size} seed={seed} n_train={n_train} n_val={n_val}\n"
     );
     out.write(hdr.as_bytes());
 
@@ -192,8 +519,10 @@ pub fn main(mut out: Stdout, mut args_cap: Arguments, mut datadir: Directory, mu
     rng.shuffle_usize(&mut order);
     let mut cursor: usize = 0usize;
 
-    let mut csv_log = String::from("step,tokens_seen,elapsed_ms,train_loss,val_loss,val_prose,val_calc,val_kv,val_read,val_multi\n");
+    let mut csv_log = String::from("step,tokens_seen,mflops,elapsed_ms,train_loss,val_loss,val_prose,val_calc,val_kv,val_read,val_multi\n");
     let t_start = clock.nanoseconds().unwrap();
+
+    let mut total_mflops: f64 = 0.0f64;
 
     // Step 0 baseline validation (50 balanced docs: 10 per domain; full 250 at final step)
     let (v0, v0_dom) = eval_val_loss(&m, &val_set, 50usize);
@@ -203,9 +532,10 @@ pub fn main(mut out: Stdout, mut args_cap: Arguments, mut datadir: Directory, mu
     let vk0 = math::fmt_f64(v0_dom[2usize], 4usize);
     let vr0 = math::fmt_f64(v0_dom[3usize], 4usize);
     let vm0 = math::fmt_f64(v0_dom[4usize], 4usize);
-    let line0 = format!("0,0,0,{v0_s},{v0_s},{vp0},{vc0},{vk0},{vr0},{vm0}\n");
+    let mf0_s = math::fmt_f64(total_mflops, 4usize);
+    let line0 = format!("0,0,{mf0_s},0,{v0_s},{v0_s},{vp0},{vc0},{vk0},{vr0},{vm0}\n");
     csv_log.push_str(line0.as_str());
-    let msg0 = format!("step=0 tokens=0 val_loss={v0_s} (prose={vp0} calc={vc0} kv={vk0} read={vr0} multi={vm0})\n");
+    let msg0 = format!("step=0 tokens=0 mflops={mf0_s} val_loss={v0_s} (prose={vp0} calc={vc0} kv={vk0} read={vr0} multi={vm0})\n");
     out.write(msg0.as_bytes());
 
     let warmup_steps: usize = if total_steps >= 40usize { 20usize } else { 2usize };
@@ -238,21 +568,48 @@ pub fn main(mut out: Stdout, mut args_cap: Arguments, mut datadir: Directory, mu
             }
             let doc_idx = order[cursor];
             cursor += 1usize;
-            let toks = &train_docs[doc_idx];
-            let t_len = toks.len() - 1usize;
-            tokens_seen += t_len;
-            let (loss, cache) = model::forward(&m, &toks[0usize..t_len], &toks[1usize..t_len + 1usize]);
-            batch_loss += loss * inv_b;
-            model::backward_accum(&m, &cache, &toks[1usize..t_len + 1usize], inv_b, &mut grads);
+            let raw = &train_raw[doc_idx];
+            let mut used_mem: bool = false;
+            if mem_mode != 0usize
+                && raw.len() >= 3usize
+                && raw[0usize] == b'Q'
+                && raw[1usize] == b':'
+                && raw[2usize] == b' '
+            {
+                let use_ex = (rng.next_u64() % 2u64) == 0u64;
+                if use_ex {
+                    let (toks, targets, _plen) = build_mem_seq(raw, &mem_centroids, &proto_traces, max_seq);
+                    let t_len = toks.len() - 1usize;
+                    tokens_seen += t_len;
+                    total_mflops += seq_train_mflops(&m.cfg, t_len);
+                    let (loss, cache) = model::forward(&m, &toks[0usize..t_len], &targets);
+                    batch_loss += loss * inv_b;
+                    model::backward_accum(&m, &cache, &targets, inv_b, &mut grads);
+                    used_mem = true;
+                }
+            }
+            if !used_mem {
+                let toks = &train_docs[doc_idx];
+                let t_len = toks.len() - 1usize;
+                tokens_seen += t_len;
+                total_mflops += seq_train_mflops(&m.cfg, t_len);
+                let (loss, cache) = model::forward(&m, &toks[0usize..t_len], &toks[1usize..t_len + 1usize]);
+                batch_loss += loss * inv_b;
+                model::backward_accum(&m, &cache, &toks[1usize..t_len + 1usize], inv_b, &mut grads);
+            }
             b += 1usize;
         }
         ema_train_loss = 0.9f64 * ema_train_loss + 0.1f64 * batch_loss;
         model::optimizer_step(&mut m, &grads, &mut opt, lr_m, lr_a, use_muon);
+        if use_muon {
+            total_mflops += muon_step_mflops(&m.cfg);
+        }
 
         if step % eval_every == 0usize || step == total_steps {
             let eval_n = if step == total_steps { 0usize } else { 50usize };
             let (vl, v_dom) = eval_val_loss(&m, &val_set, eval_n);
             let elapsed_ms = (clock.nanoseconds().unwrap() - t_start) / 1_000_000usize;
+            let mf_s = math::fmt_f64(total_mflops, 4usize);
             let tl_s = math::fmt_f64(ema_train_loss, 4usize);
             let vl_s = math::fmt_f64(vl, 4usize);
             let vp = math::fmt_f64(v_dom[0usize], 4usize);
@@ -260,14 +617,26 @@ pub fn main(mut out: Stdout, mut args_cap: Arguments, mut datadir: Directory, mu
             let vk = math::fmt_f64(v_dom[2usize], 4usize);
             let vr = math::fmt_f64(v_dom[3usize], 4usize);
             let vm = math::fmt_f64(v_dom[4usize], 4usize);
-            let row = format!("{step},{tokens_seen},{elapsed_ms},{tl_s},{vl_s},{vp},{vc},{vk},{vr},{vm}\n");
+            let row = format!("{step},{tokens_seen},{mf_s},{elapsed_ms},{tl_s},{vl_s},{vp},{vc},{vk},{vr},{vm}\n");
             csv_log.push_str(row.as_str());
             let msg = format!(
-                "step={step}/{total_steps} tokens={tokens_seen} elapsed_ms={elapsed_ms} train={tl_s} val={vl_s} (prose={vp} calc={vc} kv={vk} read={vr} multi={vm})\n"
+                "step={step}/{total_steps} tokens={tokens_seen} mflops={mf_s} elapsed_ms={elapsed_ms} train={tl_s} val={vl_s} (prose={vp} calc={vc} kv={vk} read={vr} multi={vm})\n"
             );
             out.write(msg.as_bytes());
         }
         step += 1usize;
+    }
+
+    // Final episodic-memory-augmented tool evaluation (all 200 tool docs of val_balanced.tsv)
+    if mem_mode != 0usize {
+        let (mloss, m_dom) = eval_val_mem(&m, &val_set, &mem_centroids, &proto_traces, max_seq);
+        let ml_s = math::fmt_f64(mloss, 4usize);
+        let mc = math::fmt_f64(m_dom[0usize], 4usize);
+        let mk = math::fmt_f64(m_dom[1usize], 4usize);
+        let mr = math::fmt_f64(m_dom[2usize], 4usize);
+        let mm = math::fmt_f64(m_dom[3usize], 4usize);
+        let mem_msg = format!("[train] final_val_mem_tool={ml_s} (calc={mc} kv={mk} read={mr} multi={mm})\n");
+        out.write(mem_msg.as_bytes());
     }
 
     // Save checkpoint and CSV log
