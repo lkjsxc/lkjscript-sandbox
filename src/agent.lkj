@@ -864,9 +864,9 @@ pub fn main(
     let m_ok = dom_ans[3usize]; let m_tot = dom_tot[3usize]; let m_st = dom_strict[3usize]; let m_tl = dom_tool[3usize];
 
     let summary = format!(
-        "SUMMARY ckpt={ckpt_name} mem_mode={mem_mode} tasks={total_tasks} strict_pass={strict_ok_n}/{total_tasks} raw_ans={ans_ok_n}/{total_tasks} parse_valid={parse_ok_n}/{total_tasks} tool_ok={tool_ok_n}/{total_tasks} arg_ok={arg_ok_n}/{total_tasks} emeans_mem_routing={mem_hit_n}/{total_tasks} mem_emeans_mse={mem_em_s} mem_rand_mse={mem_rd_s} elapsed_ms={elapsed_ms}\n\"
-         BY_DOMAIN_STRICT calc={c_st}/{c_tot} kv={k_st}/{k_tot} read_file={r_st}/{r_tot} multi_tool={m_st}/{m_tot}\n\
-         BY_DOMAIN_RAW calc={c_ok}/{c_tot}(tool={c_tl}) kv={k_ok}/{k_tot}(tool={k_tl}) read_file={r_ok}/{r_tot}(tool={r_tl}) multi_tool={m_ok}/{m_tot}(tool={m_tl})\n"
+        "SUMMARY ckpt={ckpt_name} mem_mode={mem_mode} tasks={total_tasks} strict_pass={strict_ok_n}/{total_tasks} raw_ans={ans_ok_n}/{total_tasks} parse_valid={parse_ok_n}/{total_tasks} tool_ok={tool_ok_n}/{total_tasks} arg_ok={arg_ok_n}/{total_tasks} emeans_mem_routing={mem_hit_n}/{total_tasks} mem_emeans_mse={mem_em_s} mem_rand_mse={mem_rd_s} elapsed_ms={elapsed_ms}\n\
+BY_DOMAIN_STRICT calc={c_st}/{c_tot} kv={k_st}/{k_tot} read_file={r_st}/{r_tot} multi_tool={m_st}/{m_tot}\n\
+BY_DOMAIN_RAW calc={c_ok}/{c_tot}(tool={c_tl}) kv={k_ok}/{k_tot}(tool={k_tl}) read_file={r_ok}/{r_tot}(tool={r_tl}) multi_tool={m_ok}/{m_tot}(tool={m_tl})\n"
     );
     let mut full_out = summary.clone();
     full_out.push_str("\n");
