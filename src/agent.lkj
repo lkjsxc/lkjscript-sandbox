@@ -391,6 +391,7 @@ struct TaskOutcome {
     first_tool_ok: bool,
     first_arg_ok: bool,
     ans_exact: bool,
+    strict_valid: bool,
     mem_domain_hit: bool,
     pred_ans: String,
     transcript: String,
@@ -400,13 +401,19 @@ fn run_single_task(
     m: &model::ModelParams,
     task: &AgentTask,
     fixtures: &mut ReadDirectory,
-    mem_centroids: &[f32],
+    mem_mode: &str,
+    em_mem: &emeans::EmeansResult,
+    em_proto_traces: &[String],
     mem_proto_domains: &[String],
+    rand_centroids: &[f32],
+    rand_proto_traces: &[String],
+    rand_proto_domains: &[String],
     mem_k: usize,
     mem_d: usize,
 ) -> TaskOutcome {
     // Evaluate e-means quantized episodic memory retrieval for this task query
     let q_emb = tokenizer::embed_text_sphere(task.prompt.as_bytes(), mem_d);
+    
     let mut best_c: usize = 0usize;
     let mut best_sim: f32 = -1e30f32;
     let mut c: usize = 0usize;
@@ -415,7 +422,7 @@ fn run_single_task(
         let mut dot: f32 = 0.0f32;
         let mut j: usize = 0usize;
         while j < mem_d {
-            dot += q_emb[j] * mem_centroids[off + j];
+            dot += q_emb[j] * em_mem.centroids[off + j];
             j += 1usize;
         }
         if dot > best_sim {
@@ -426,17 +433,96 @@ fn run_single_task(
     }
     let mem_domain_hit = mem_proto_domains[best_c].as_str() == task.domain.as_str();
 
+    // Build context based on memory mode
+    let mut ctx: Vec<usize> = Vec::new();
+    let mut transcript = String::new();
+    let mut ex_q_first_line = String::new();
+    
+    if mem_mode == "off" {
+        ctx = tokenizer::encode_str(task.prompt.as_str(), true, false);
+        ctx.push(10usize);
+        transcript = format!("[MEM_MODE=off]\n{}\n", task.prompt);
+    } else if mem_mode == "emeans" {
+        let ex = em_proto_traces[best_c].clone();
+        // Extract first line of exemplar for header
+        let ex_b = ex.as_bytes();
+        let mut ex_start: usize = 0usize;
+        let mut ex_i: usize = 0usize;
+        let mut found_first = false;
+        while ex_i <= ex_b.len() {
+            if ex_i == ex_b.len() || ex_b[ex_i] == b'\n' {
+                if ex_i > ex_start {
+                    let eline = std::str::from_utf8(&ex_b[ex_start..ex_i]).unwrap().to_string();
+                    if !found_first {
+                        ex_q_first_line = eline.clone();
+                        found_first = true;
+                    }
+                }
+                ex_start = ex_i + 1usize;
+            }
+            ex_i += 1usize;
+        }
+        let prefix = format!("EX:\n{}\n---\n{}\n", ex, task.prompt);
+        ctx = tokenizer::encode_str(prefix.as_str(), true, false);
+        transcript = format!("[MEM_MODE=emeans EX_Q={}]\n{}", ex_q_first_line, prefix);
+    } else {
+        // random mode
+        let mut best_rc: usize = 0usize;
+        let mut best_rsim: f32 = -1e30f32;
+        let mut rc: usize = 0usize;
+        while rc < mem_k {
+            let off = rc * mem_d;
+            let mut dot: f32 = 0.0f32;
+            let mut j: usize = 0usize;
+            while j < mem_d {
+                dot += q_emb[j] * rand_centroids[off + j];
+                j += 1usize;
+            }
+            if dot > best_rsim {
+                best_rsim = dot;
+                best_rc = rc;
+            }
+            rc += 1usize;
+        }
+        let ex = rand_proto_traces[best_rc].clone();
+        // Extract first line of exemplar for header
+        let ex_b = ex.as_bytes();
+        let mut ex_start: usize = 0usize;
+        let mut ex_i: usize = 0usize;
+        let mut found_first = false;
+        while ex_i <= ex_b.len() {
+            if ex_i == ex_b.len() || ex_b[ex_i] == b'\n' {
+                if ex_i > ex_start {
+                    let eline = std::str::from_utf8(&ex_b[ex_start..ex_i]).unwrap().to_string();
+                    if !found_first {
+                        ex_q_first_line = eline.clone();
+                        found_first = true;
+                    }
+                }
+                ex_start = ex_i + 1usize;
+            }
+            ex_i += 1usize;
+        }
+        let prefix = format!("EX:\n{}\n---\n{}\n", ex, task.prompt);
+        ctx = tokenizer::encode_str(prefix.as_str(), true, false);
+        transcript = format!("[MEM_MODE=random EX_Q={}]\n{}", ex_q_first_line, prefix);
+    }
+
     // Pure pretrained-LLM autoregressive agent loop
     let mut kv = KvStore::new();
-    let mut ctx = tokenizer::encode_str(task.prompt.as_str(), true, false);
-    ctx.push(10usize); // '\n'
-
-    let mut transcript = format!("{}\n", task.prompt);
+    
     let mut parse_valid = false;
     let mut saw_first_call = false;
     let mut first_tool_ok = false;
     let mut first_arg_ok = false;
     let mut pred_ans = String::new();
+
+    // Strict trajectory validity tracking
+    let mut called_tools: Vec<String> = Vec::new();
+    let mut called_args: Vec<String> = Vec::new();
+    let mut tool_obs: Vec<String> = Vec::new();
+    let mut had_bad_line = false;
+    let mut had_tool_err = false;
 
     let mut turn: usize = 0usize;
     while turn < 5usize {
@@ -448,6 +534,8 @@ fn run_single_task(
         if line.starts_with("CALL ") {
             let rest = trim_ascii(&line.as_str()[5usize..line.len()]);
             let (tool_name, tool_arg) = split_once_space(rest.as_str());
+            called_tools.push(tool_name.clone());
+            called_args.push(tool_arg.clone());
             if !saw_first_call {
                 saw_first_call = true;
                 first_tool_ok = tool_name.as_str() == task.expected_tool.as_str();
@@ -465,7 +553,11 @@ fn run_single_task(
             } else {
                 "ERR_UNKNOWN_TOOL".to_string()
             };
-            let obs_line = format!("OBS {obs}\n");
+            tool_obs.push(obs.clone());
+            if obs.starts_with("ERR_") {
+                had_tool_err = true;
+            }
+            let obs_line = format!("OBS {}\n", obs);
             transcript.push_str(obs_line.as_str());
             append_text_tokens(&mut ctx, obs_line.as_str());
         } else if line.starts_with("ANS ") {
@@ -475,17 +567,68 @@ fn run_single_task(
         } else if hit_eos {
             break;
         } else {
+            had_bad_line = true;
             break;
         }
         turn += 1usize;
     }
 
+    // If we hit max turns without ANS, mark as bad line
+    if turn >= 5usize && !parse_valid {
+        had_bad_line = true;
+    }
+
     let ans_exact = parse_valid && (pred_ans.as_str() == task.expected_ans.as_str());
+
+    // Compute strict trajectory validity
+    let mut strict_valid = parse_valid && !had_bad_line && !had_tool_err && ans_exact;
+    if strict_valid {
+        if task.domain.as_str() == "calc" {
+            strict_valid = called_tools.len() == 1usize 
+                && called_tools[0usize].as_str() == "calc" 
+                && called_args[0usize].as_str() == task.expected_arg.as_str()
+                && tool_obs[0usize].as_str() == task.expected_ans.as_str()
+                && pred_ans.as_str() == tool_obs[0usize].as_str();
+        } else if task.domain.as_str() == "kv" {
+            let (exp_key, _exp_val) = split_once_space(task.expected_arg.as_str());
+            strict_valid = called_tools.len() == 2usize
+                && called_tools[0usize].as_str() == "kv_set"
+                && called_args[0usize].as_str() == task.expected_arg.as_str()
+                && tool_obs[0usize].as_str() == "OK"
+                && called_tools[1usize].as_str() == "kv_get"
+                && called_args[1usize].as_str() == exp_key.as_str()
+                && tool_obs[1usize].as_str() == task.expected_ans.as_str()
+                && pred_ans.as_str() == tool_obs[1usize].as_str();
+        } else if task.domain.as_str() == "read_file" {
+            strict_valid = called_tools.len() == 1usize
+                && called_tools[0usize].as_str() == "read_file"
+                && called_args[0usize].as_str() == task.expected_arg.as_str()
+                && tool_obs[0usize].as_str() == task.expected_ans.as_str()
+                && pred_ans.as_str() == tool_obs[0usize].as_str();
+        } else {
+            // multi_tool
+            strict_valid = called_tools.len() == 2usize
+                && called_tools[0usize].as_str() == "read_file"
+                && called_args[0usize].as_str() == task.expected_arg.as_str()
+                && called_tools[1usize].as_str() == "calc"
+                && called_args[1usize].as_str() == tool_obs[0usize].as_str()
+                && tool_obs[1usize].as_str() == task.expected_ans.as_str()
+                && pred_ans.as_str() == tool_obs[1usize].as_str();
+        }
+    }
+
+    // Add status tag to transcript
+    let status_tag = if strict_valid { "STRICT_PASS" } 
+        else if ans_exact { "RAW_ONLY" } 
+        else { "FAIL" };
+    transcript.push_str(format!("[{}]\n", status_tag).as_str());
+
     TaskOutcome {
         parse_valid,
         first_tool_ok,
         first_arg_ok,
         ans_exact,
+        strict_valid,
         mem_domain_hit,
         pred_ans,
         transcript,
@@ -507,13 +650,20 @@ pub fn main(
 ) {
     let argv = args_cap.args();
     if argv.len() < 4usize {
-        out.write("usage: agent <ckpt_file> <tasks_tsv> <memory_tsv> <report_out>\n".as_bytes());
+        out.write("usage: agent <ckpt_file> <tasks_tsv> <memory_tsv> <report_out> [mem_mode:off|emeans|random]\n".as_bytes());
         return;
     }
     let ckpt_name = arg_str(&argv[0usize]);
     let tasks_name = arg_str(&argv[1usize]);
     let mem_name = arg_str(&argv[2usize]);
     let report_name = arg_str(&argv[3usize]);
+
+    // Parse mem_mode, default to "emeans"
+    let mem_mode = if argv.len() >= 5usize {
+        arg_str(&argv[4usize])
+    } else {
+        "emeans".to_string()
+    };
 
     let t0 = clock.nanoseconds().unwrap();
     let mut ckpt_f = ckptdir.open(ckpt_name.as_str()).unwrap();
@@ -553,6 +703,51 @@ pub fn main(
     let em_mem = emeans::train_emeans(&em_cfg, &mem_emb, mem_n, &empty_f32, &empty_f32, &empty_perms, &empty_f64);
     let (mem_em_mse, mem_assign) = emeans::evaluate_mse(&mem_emb, mem_n, &em_mem.centroids, mem_k, mem_d, true);
 
+    // Select canonical medoid prototype traces for e-means
+    let mut em_proto_traces: Vec<String> = Vec::new();
+    let mut c: usize = 0usize;
+    while c < mem_k {
+        let off = c * mem_d;
+        let mut best_mi: usize = 0usize;
+        let mut best_sim: f32 = -1e30f32;
+        // First try to find medoid within cluster
+        mi = 0usize;
+        while mi < mem_n {
+            if mem_assign[mi] == c {
+                let mut dot: f32 = 0.0f32;
+                let mut j: usize = 0usize;
+                while j < mem_d {
+                    dot += mem_emb[mi * mem_d + j] * em_mem.centroids[off + j];
+                    j += 1usize;
+                }
+                if dot > best_sim {
+                    best_sim = dot;
+                    best_mi = mi;
+                }
+            }
+            mi += 1usize;
+        }
+        // If cluster is empty, pick global best
+        if best_sim == -1e30f32 {
+            mi = 0usize;
+            while mi < mem_n {
+                let mut dot: f32 = 0.0f32;
+                let mut j: usize = 0usize;
+                while j < mem_d {
+                    dot += mem_emb[mi * mem_d + j] * em_mem.centroids[off + j];
+                    j += 1usize;
+                }
+                if dot > best_sim {
+                    best_sim = dot;
+                    best_mi = mi;
+                }
+                mi += 1usize;
+            }
+        }
+        em_proto_traces.push(mem_items[best_mi].trace.clone());
+        c += 1usize;
+    }
+
     // Random prototype baseline for episodic memory quantization (same k=8 budget)
     let mut rng_m = math::Rng::new(777u64);
     let mut rperm: Vec<usize> = Vec::new();
@@ -571,9 +766,19 @@ pub fn main(
     }
     let (mem_rand_mse, _) = emeans::evaluate_mse(&mem_emb, mem_n, &rand_centroids, mem_k, mem_d, true);
 
+    // Random prototype traces and domains
+    let mut rand_proto_traces: Vec<String> = Vec::new();
+    let mut rand_proto_domains: Vec<String> = Vec::new();
+    rc = 0usize;
+    while rc < mem_k {
+        rand_proto_traces.push(mem_items[rperm[rc]].trace.clone());
+        rand_proto_domains.push(mem_items[rperm[rc]].domain.clone());
+        rc += 1usize;
+    }
+
     // Assign each e-means centroid its majority domain label from its cluster members
     let mut mem_proto_domains: Vec<String> = Vec::new();
-    let mut c: usize = 0usize;
+    c = 0usize;
     while c < mem_k {
         let mut dom_cnt: Vec<usize> = vec![0usize; 4usize];
         mi = 0usize;
@@ -607,23 +812,26 @@ pub fn main(
     let mut tool_ok_n: usize = 0usize;
     let mut arg_ok_n: usize = 0usize;
     let mut ans_ok_n: usize = 0usize;
+    let mut strict_ok_n: usize = 0usize;
     let mut mem_hit_n: usize = 0usize;
 
-    // Per-domain exact answer counts: [calc, kv, read_file, multi_tool]
+    // Per-domain counts: [calc, kv, read_file, multi_tool]
     let mut dom_tot: Vec<usize> = vec![0usize; 4usize];
     let mut dom_ans: Vec<usize> = vec![0usize; 4usize];
+    let mut dom_strict: Vec<usize> = vec![0usize; 4usize];
     let mut dom_tool: Vec<usize> = vec![0usize; 4usize];
 
     let mut log_buf = String::new();
     let mut ti: usize = 0usize;
     while ti < tasks.len() {
         let task = &tasks[ti];
-        let res = run_single_task(&m, task, &mut fixtures, &em_mem.centroids, &mem_proto_domains, mem_k, mem_d);
+        let res = run_single_task(&m, task, &mut fixtures, mem_mode.as_str(), &em_mem, &em_proto_traces, &mem_proto_domains, &rand_centroids, &rand_proto_traces, &rand_proto_domains, mem_k, mem_d);
         total_tasks += 1usize;
         if res.parse_valid { parse_ok_n += 1usize; }
         if res.first_tool_ok { tool_ok_n += 1usize; }
         if res.first_arg_ok { arg_ok_n += 1usize; }
         if res.ans_exact { ans_ok_n += 1usize; }
+        if res.strict_valid { strict_ok_n += 1usize; }
         if res.mem_domain_hit { mem_hit_n += 1usize; }
 
         let dm_idx = if task.domain.as_str() == "calc" { 0usize }
@@ -632,9 +840,12 @@ pub fn main(
             else { 3usize };
         dom_tot[dm_idx] = dom_tot[dm_idx] + 1usize;
         if res.ans_exact { dom_ans[dm_idx] = dom_ans[dm_idx] + 1usize; }
+        if res.strict_valid { dom_strict[dm_idx] = dom_strict[dm_idx] + 1usize; }
         if res.first_tool_ok { dom_tool[dm_idx] = dom_tool[dm_idx] + 1usize; }
 
-        let pass_s = if res.ans_exact { "PASS" } else { "FAIL" };
+        let pass_s = if res.strict_valid { "STRICT_PASS" }
+            else if res.ans_exact { "RAW_ONLY" }
+            else { "FAIL" };
         let t_dom = task.domain.as_str();
         let t_exp = task.expected_ans.as_str();
         let t_pred = res.pred_ans.as_str();
@@ -647,17 +858,15 @@ pub fn main(
     let elapsed_ms = (clock.nanoseconds().unwrap() - t0) / 1_000_000usize;
     let mem_em_s = math::fmt_f64(mem_em_mse, 6usize);
     let mem_rd_s = math::fmt_f64(mem_rand_mse, 6usize);
-    let c_ok = dom_ans[0usize]; let c_tot = dom_tot[0usize]; let c_tl = dom_tool[0usize];
-    let k_ok = dom_ans[1usize]; let k_tot = dom_tot[1usize]; let k_tl = dom_tool[1usize];
-    let r_ok = dom_ans[2usize]; let r_tot = dom_tot[2usize]; let r_tl = dom_tool[2usize];
-    let m_ok = dom_ans[3usize]; let m_tot = dom_tot[3usize]; let m_tl = dom_tool[3usize];
+    let c_ok = dom_ans[0usize]; let c_tot = dom_tot[0usize]; let c_st = dom_strict[0usize]; let c_tl = dom_tool[0usize];
+    let k_ok = dom_ans[1usize]; let k_tot = dom_tot[1usize]; let k_st = dom_strict[1usize]; let k_tl = dom_tool[1usize];
+    let r_ok = dom_ans[2usize]; let r_tot = dom_tot[2usize]; let r_st = dom_strict[2usize]; let r_tl = dom_tool[2usize];
+    let m_ok = dom_ans[3usize]; let m_tot = dom_tot[3usize]; let m_st = dom_strict[3usize]; let m_tl = dom_tool[3usize];
 
     let summary = format!(
-        "SUMMARY ckpt={ckpt_name} tasks={total_tasks} parse_valid={parse_ok_n}/{total_tasks} \
-         tool_ok={tool_ok_n}/{total_tasks} arg_ok={arg_ok_n}/{total_tasks} ans_exact={ans_ok_n}/{total_tasks} \
-         emeans_mem_routing={mem_hit_n}/{total_tasks} mem_emeans_mse={mem_em_s} mem_rand_mse={mem_rd_s} elapsed_ms={elapsed_ms}\n\
-         BY_DOMAIN calc={c_ok}/{c_tot}(tool={c_tl}) kv={k_ok}/{k_tot}(tool={k_tl}) \
-         read_file={r_ok}/{r_tot}(tool={r_tl}) multi_tool={m_ok}/{m_tot}(tool={m_tl})\n"
+        "SUMMARY ckpt={ckpt_name} mem_mode={mem_mode} tasks={total_tasks} strict_pass={strict_ok_n}/{total_tasks} raw_ans={ans_ok_n}/{total_tasks} parse_valid={parse_ok_n}/{total_tasks} tool_ok={tool_ok_n}/{total_tasks} arg_ok={arg_ok_n}/{total_tasks} emeans_mem_routing={mem_hit_n}/{total_tasks} mem_emeans_mse={mem_em_s} mem_rand_mse={mem_rd_s} elapsed_ms={elapsed_ms}\n\"
+         BY_DOMAIN_STRICT calc={c_st}/{c_tot} kv={k_st}/{k_tot} read_file={r_st}/{r_tot} multi_tool={m_st}/{m_tot}\n\
+         BY_DOMAIN_RAW calc={c_ok}/{c_tot}(tool={c_tl}) kv={k_ok}/{k_tot}(tool={k_tl}) read_file={r_ok}/{r_tot}(tool={r_tl}) multi_tool={m_ok}/{m_tot}(tool={m_tl})\n"
     );
     let mut full_out = summary.clone();
     full_out.push_str("\n");
