@@ -1,0 +1,147 @@
+//! CLI binary for verifying pure-lkjscript e-means parity against faiss.contrib.e_means.NumpyEmeans
+//! and comparing e-means vs Lloyd k-means convergence.
+
+mod math;
+mod emeans;
+
+pub fn main(mut out: Stdout, mut workdir: Directory) {
+    let mut in_file = match workdir.open("emeans_parity_in.bin") {
+        Ok(f) => f,
+        Err(_) => panic!("failed to open emeans_parity_in.bin"),
+    };
+    let bytes = match in_file.read_to_end() {
+        Ok(b) => b,
+        Err(_) => panic!("failed to read emeans_parity_in.bin"),
+    };
+
+    // Binary format (all little-endian):
+    // header: u32 n, u32 d, u32 k, u32 spherical, u32 revival_mode, u32 has_perms, f64 nepochs, u32 lloyd_epochs, u32 num_split_u
+    let n = math::read_u32_le(&bytes, 0usize) as usize;
+    let d = math::read_u32_le(&bytes, 4usize) as usize;
+    let k = math::read_u32_le(&bytes, 8usize) as usize;
+    let spherical = math::read_u32_le(&bytes, 12usize) != 0u32;
+    let revival_mode = math::read_u32_le(&bytes, 16usize) as u8;
+    let num_perms = math::read_u32_le(&bytes, 20usize) as usize;
+    let nepochs = math::read_f64_le(&bytes, 24usize);
+    let lloyd_epochs = math::read_u32_le(&bytes, 32usize) as usize;
+    let num_split_u = math::read_u32_le(&bytes, 36usize) as usize;
+    let mut off: usize = 40usize;
+
+    let mut x: Vec<f32> = vec![0.0f32; n * d];
+    let mut i: usize = 0usize;
+    while i < n * d {
+        x[i] = math::read_f32_le(&bytes, off);
+        off += 4usize;
+        i += 1usize;
+    }
+
+    let mut init_c: Vec<f32> = vec![0.0f32; k * d];
+    i = 0usize;
+    while i < k * d {
+        init_c[i] = math::read_f32_le(&bytes, off);
+        off += 4usize;
+        i += 1usize;
+    }
+
+    let mut init_axes: Vec<f32> = vec![0.0f32; k * d];
+    i = 0usize;
+    while i < k * d {
+        init_axes[i] = math::read_f32_le(&bytes, off);
+        off += 4usize;
+        i += 1usize;
+    }
+
+    let mut perms: Vec<Vec<usize>> = Vec::new();
+    let mut p_idx: usize = 0usize;
+    while p_idx < num_perms {
+        let mut perm: Vec<usize> = vec![0usize; n];
+        let mut j: usize = 0usize;
+        while j < n {
+            perm[j] = math::read_u32_le(&bytes, off) as usize;
+            off += 4usize;
+            j += 1usize;
+        }
+        perms.push(perm);
+        p_idx += 1usize;
+    }
+
+    let mut split_u: Vec<f64> = vec![0.0f64; num_split_u];
+    let mut si: usize = 0usize;
+    while si < num_split_u {
+        split_u[si] = math::read_f64_le(&bytes, off);
+        off += 8usize;
+        si += 1usize;
+    }
+
+    let cfg = emeans::EmeansConfig {
+        d,
+        k,
+        nepochs,
+        batch_size: 0usize,
+        alpha0: 0.0f64,
+        batch_law: emeans::BATCH_LAW_AUTO,
+        revival_mode,
+        unused_threshold: emeans::UNUSED_THRESHOLD_DEFAULT,
+        spherical,
+        closing_handover: true,
+        seed: 1234u64,
+    };
+
+    let res = emeans::train_emeans(&cfg, &x, n, &init_c, &init_axes, &perms, &split_u);
+    let (final_mse, _) = emeans::evaluate_mse(&x, n, &res.centroids, k, d, spherical);
+
+    // Optional Lloyd comparison
+    let mut lloyd_final_mse: f64 = 0.0f64;
+    if lloyd_epochs > 0usize {
+        let (lc, _) = emeans::train_lloyd(&x, n, d, k, lloyd_epochs, spherical, &init_c, 1234u64);
+        let (lm, _) = emeans::evaluate_mse(&x, n, &lc, k, d, spherical);
+        lloyd_final_mse = lm;
+    }
+
+    // Write binary output:
+    // u32 batch_size, f64 alpha0, u32 total_steps, u32 n_splits, u32 num_obj, f64 final_mse, f64 lloyd_mse,
+    // obj[num_obj] (f64), centroids[k*d] (f32), labels[n] (i64)
+    let mut out_bytes: Vec<u8> = Vec::new();
+    math::push_u32_le(&mut out_bytes, res.recipe.batch_size as u32);
+    math::push_f64_le(&mut out_bytes, res.recipe.alpha0);
+    math::push_u32_le(&mut out_bytes, res.recipe.total_steps as u32);
+    math::push_u32_le(&mut out_bytes, res.n_splits as u32);
+    math::push_u32_le(&mut out_bytes, res.objectives.len() as u32);
+    math::push_f64_le(&mut out_bytes, final_mse);
+    math::push_f64_le(&mut out_bytes, lloyd_final_mse);
+    let mut oi: usize = 0usize;
+    while oi < res.objectives.len() {
+        math::push_f64_le(&mut out_bytes, res.objectives[oi]);
+        oi += 1usize;
+    }
+    let mut ci: usize = 0usize;
+    while ci < k * d {
+        math::push_f32_le(&mut out_bytes, res.centroids[ci]);
+        ci += 1usize;
+    }
+    let mut li: usize = 0usize;
+    while li < n {
+        math::push_i64_le(&mut out_bytes, res.labels[li]);
+        li += 1usize;
+    }
+
+    let mut out_file = match workdir.create("emeans_parity_out.bin") {
+        Ok(f) => f,
+        Err(_) => panic!("failed to create emeans_parity_out.bin"),
+    };
+    match out_file.write_all(&out_bytes) {
+        Ok(()) => (),
+        Err(_) => panic!("failed to write emeans_parity_out.bin"),
+    };
+
+    let mse_s = math::fmt_f64(final_mse, 6usize);
+    let lmse_s = math::fmt_f64(lloyd_final_mse, 6usize);
+    let a0_s = math::fmt_f64(res.recipe.alpha0, 6usize);
+    let bsz = res.recipe.batch_size;
+    let tsteps = res.recipe.total_steps;
+    let nsp = res.n_splits;
+    let msg = format!(
+        "lkjscript e-means done: batch_size={bsz} alpha0={a0_s} steps={tsteps} splits={nsp} final_mse={mse_s} lloyd_mse={lmse_s}\n"
+    );
+    out.write(msg.as_bytes());
+}
