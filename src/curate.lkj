@@ -61,6 +61,25 @@ fn escape_text(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+fn starts_with_bytes(hay: &[u8], pat: &[u8]) -> bool {
+    if pat.len() > hay.len() { return false; }
+    let mut i: usize = 0usize;
+    while i < pat.len() {
+        if hay[i] != pat[i] { return false; }
+        i += 1usize;
+    }
+    true
+}
+
+fn is_boilerplate_rule(doc: &[u8]) -> bool {
+    starts_with_bytes(doc, b"NOTICE:") ||
+    starts_with_bytes(doc, b"LOG INFO") ||
+    starts_with_bytes(doc, b"FOOTER ") ||
+    starts_with_bytes(doc, b"BANNER ") ||
+    starts_with_bytes(doc, b"CACHE HIT") ||
+    starts_with_bytes(doc, b"NAV ")
+}
+
 fn domain_id(dom: &[u8]) -> usize {
     if dom.len() >= 4usize && dom[0usize] == b'b' && dom[1usize] == b'o' { return 0usize; } // boilerplate
     if dom.len() >= 4usize && dom[0usize] == b'p' && dom[1usize] == b'r' { return 1usize; } // prose
@@ -208,6 +227,37 @@ pub fn main(mut out: Stdout, mut datadir: Directory, mut clock: Clock) {
         idx += 1usize;
     }
 
+    // Control: rule-based boilerplate-filter selection of exact same N_select documents
+    let t_rule0 = clock.nanoseconds().unwrap();
+    let mut rule_passed: Vec<usize> = Vec::new();
+    let mut rule_failed: Vec<usize> = Vec::new();
+    idx = 0usize;
+    while idx < n {
+        if !is_boilerplate_rule(&docs[idx]) {
+            rule_passed.push(idx);
+        } else {
+            rule_failed.push(idx);
+        }
+        idx += 1usize;
+    }
+    let n_kept = rule_passed.len();
+    let mut rng_rule = math::Rng::new(9003u64);
+    rng_rule.shuffle_usize(&mut rule_passed);
+    rng_rule.shuffle_usize(&mut rule_failed);
+    let mut rule_selected: Vec<usize> = Vec::new();
+    idx = 0usize;
+    while idx < rule_passed.len() && rule_selected.len() < n_select {
+        rule_selected.push(rule_passed[idx]);
+        idx += 1usize;
+    }
+    idx = 0usize;
+    while idx < rule_failed.len() && rule_selected.len() < n_select {
+        rule_selected.push(rule_failed[idx]);
+        idx += 1usize;
+    }
+    let t_rule1 = clock.nanoseconds().unwrap();
+    let rule_ms = (t_rule1 - t_rule0) / 1_000_000usize;
+
     // Write train_emeans.txt and train_random.txt (one escaped document per line)
     let mut em_bytes: Vec<u8> = Vec::new();
     let mut em_dom_counts: Vec<usize> = vec![0usize; 6usize];
@@ -243,6 +293,24 @@ pub fn main(mut out: Stdout, mut datadir: Directory, mut clock: Clock) {
     let mut rd_file = datadir.create("train_random.txt").unwrap();
     rd_file.write_all(&rd_bytes).unwrap();
 
+    // Write train_rule.txt
+    let mut ru_bytes: Vec<u8> = Vec::new();
+    let mut ru_dom_counts: Vec<usize> = vec![0usize; 6usize];
+    let mut ru_total_chars: usize = 0usize;
+    idx = 0usize;
+    while idx < rule_selected.len() {
+        let doc_i = rule_selected[idx];
+        ru_dom_counts[domains[doc_i]] = ru_dom_counts[domains[doc_i]] + 1usize;
+        ru_total_chars += docs[doc_i].len();
+        let esc = escape_text(&docs[doc_i]);
+        let mut b_i: usize = 0usize;
+        while b_i < esc.len() { ru_bytes.push(esc[b_i]); b_i += 1usize; }
+        ru_bytes.push(b'\n');
+        idx += 1usize;
+    }
+    let mut ru_file = datadir.create("train_rule.txt").unwrap();
+    ru_file.write_all(&ru_bytes).unwrap();
+
     // Compute raw candidate domain counts for stats
     let mut raw_dom_counts: Vec<usize> = vec![0usize; 6usize];
     idx = 0usize;
@@ -262,6 +330,8 @@ pub fn main(mut out: Stdout, mut datadir: Directory, mut clock: Clock) {
     let em_d3 = em_dom_counts[3usize]; let em_d4 = em_dom_counts[4usize]; let em_d5 = em_dom_counts[5usize];
     let rd_d0 = rd_dom_counts[0usize]; let rd_d1 = rd_dom_counts[1usize]; let rd_d2 = rd_dom_counts[2usize];
     let rd_d3 = rd_dom_counts[3usize]; let rd_d4 = rd_dom_counts[4usize]; let rd_d5 = rd_dom_counts[5usize];
+    let ru_d0 = ru_dom_counts[0usize]; let ru_d1 = ru_dom_counts[1usize]; let ru_d2 = ru_dom_counts[2usize];
+    let ru_d3 = ru_dom_counts[3usize]; let ru_d4 = ru_dom_counts[4usize]; let ru_d5 = ru_dom_counts[5usize];
     let rw_d0 = raw_dom_counts[0usize]; let rw_d1 = raw_dom_counts[1usize]; let rw_d2 = raw_dom_counts[2usize];
     let rw_d3 = raw_dom_counts[3usize]; let rw_d4 = raw_dom_counts[4usize]; let rw_d5 = raw_dom_counts[5usize];
 
@@ -272,6 +342,8 @@ pub fn main(mut out: Stdout, mut datadir: Directory, mut clock: Clock) {
          raw_domains:    boilerplate={rw_d0} prose={rw_d1} calc={rw_d2} kv={rw_d3} read_file={rw_d4} multi_tool={rw_d5}\n\
          emeans_domains: boilerplate={em_d0} prose={em_d1} calc={em_d2} kv={em_d3} read_file={em_d4} multi_tool={em_d5} chars={em_total_chars}\n\
          random_domains: boilerplate={rd_d0} prose={rd_d1} calc={rd_d2} kv={rd_d3} read_file={rd_d4} multi_tool={rd_d5} chars={rd_total_chars}\n\
+         rule_domains:    boilerplate={ru_d0} prose={ru_d1} calc={ru_d2} kv={ru_d3} read_file={ru_d4} multi_tool={ru_d5} chars={ru_total_chars}\n\
+         rule_filter: kept={n_kept} time_ms={rule_ms}\n\
          total_time_ms={tot_ms}\n"
     );
     let mut st_file = datadir.create("curation_stats.txt").unwrap();
