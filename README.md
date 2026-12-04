@@ -10,7 +10,7 @@ This is a home for multiple independent projects, not another copy of the langua
 | --- | --- | --- |
 | [Traffic City](projects/traffic-city/) | Browser city builder with native traffic, rail, economy, and persistence | lkjscript 0.1.77 |
 | [lkjsns](projects/lkjsns/) | Native community app with query search, private tagged Drive, and bounded 256 MiB media | lkjscript 0.1.89 |
-| [lkjscript-lm](projects/lkjscript-lm/) | Experiment: tiny nGPT + Muon language model, e-means curation, and a confined agent, all in lkjscript (round one measured; round-two study planned) | lkjscript gen-2 `449caebb3` |
+| [lkjscript-lm](projects/lkjscript-lm/) | Experiment: tiny nGPT + Muon/AdamW language model, e-means curation, and a confined agent, all in lkjscript (round one and round-two 5-seed study measured) | lkjscript gen-2 `449caebb3` |
 
 ## Layout
 
