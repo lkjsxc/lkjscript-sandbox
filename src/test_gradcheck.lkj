@@ -1,0 +1,145 @@
+//! Finite-difference gradient check for every parameter tensor of our pure-lkjscript nGPT model
+//! plus Muon Newton-Schulz orthogonality test and checkpoint round-trip test.
+
+mod math;
+mod tokenizer;
+mod model;
+
+fn rel_err(a: f64, b: f64) -> f64 {
+    math::f64_abs(a - b) / (1.0f64 + math::f64_abs(a) + math::f64_abs(b))
+}
+
+fn check_vec_grad(
+    m: &mut model::ModelParams,
+    tokens: &[usize],
+    targets: &[usize],
+    analytic: &[f64],
+    kind: usize,
+    layer_idx: usize,
+    max_check: usize,
+) -> f64 {
+    let eps: f64 = 1e-5f64;
+    let n = if analytic.len() < max_check { analytic.len() } else { max_check };
+    let mut worst: f64 = 0.0f64;
+    let mut i: usize = 0usize;
+    while i < n {
+        let orig = read_param(m, kind, layer_idx, i);
+        write_param(m, kind, layer_idx, i, orig + eps);
+        let (lp, _) = model::forward(m, tokens, targets);
+        write_param(m, kind, layer_idx, i, orig - eps);
+        let (lm, _) = model::forward(m, tokens, targets);
+        write_param(m, kind, layer_idx, i, orig);
+        let fd = (lp - lm) / (2.0f64 * eps);
+        let err = rel_err(analytic[i], fd);
+        if err > worst { worst = err; }
+        i += 1usize;
+    }
+    worst
+}
+
+fn read_param(m: &model::ModelParams, kind: usize, l: usize, idx: usize) -> f64 {
+    match kind {
+        0usize => m.w_tok[idx],
+        1usize => m.w_pos[idx],
+        2usize => m.w_out[idx],
+        3usize => m.layers[l].wq[idx],
+        4usize => m.layers[l].wk[idx],
+        5usize => m.layers[l].wv[idx],
+        6usize => m.layers[l].wo[idx],
+        7usize => m.layers[l].s_qk[idx],
+        8usize => m.layers[l].alpha_attn[idx],
+        9usize => m.layers[l].wu[idx],
+        10usize => m.layers[l].wv_mlp[idx],
+        11usize => m.layers[l].wd[idx],
+        _ => m.layers[l].alpha_mlp[idx],
+    }
+}
+
+fn write_param(m: &mut model::ModelParams, kind: usize, l: usize, idx: usize, v: f64) {
+    match kind {
+        0usize => { m.w_tok[idx] = v; }
+        1usize => { m.w_pos[idx] = v; }
+        2usize => { m.w_out[idx] = v; }
+        3usize => { m.layers[l].wq[idx] = v; }
+        4usize => { m.layers[l].wk[idx] = v; }
+        5usize => { m.layers[l].wv[idx] = v; }
+        6usize => { m.layers[l].wo[idx] = v; }
+        7usize => { m.layers[l].s_qk[idx] = v; }
+        8usize => { m.layers[l].alpha_attn[idx] = v; }
+        9usize => { m.layers[l].wu[idx] = v; }
+        10usize => { m.layers[l].wv_mlp[idx] = v; }
+        11usize => { m.layers[l].wd[idx] = v; }
+        _ => { m.layers[l].alpha_mlp[idx] = v; }
+    }
+}
+
+#[test]
+fn test_ngpt_gradcheck_and_muon() {
+    let cfg = model::ModelConfig {
+        vocab_size: 12usize,
+        d_model: 8usize,
+        n_layers: 2usize,
+        n_heads: 2usize,
+        d_ff: 12usize,
+        max_seq_len: 8usize,
+    };
+    let mut m = model::init_model(cfg, 777u64);
+    let tokens: Vec<usize> = vec![1usize, 5usize, 3usize, 9usize, 2usize];
+    let targets: Vec<usize> = vec![5usize, 3usize, 9usize, 2usize, 4usize];
+
+    let (loss0, cache) = model::forward(&m, &tokens, &targets);
+    let mut grads = model::zero_grads(&m.cfg);
+    model::backward_accum(&m, &cache, &targets, 1.0f64, &mut grads);
+
+    // Check scalar s_z
+    let eps: f64 = 1e-5f64;
+    let orig_sz = m.s_z;
+    m.s_z = orig_sz + eps;
+    let (lp, _) = model::forward(&m, &tokens, &targets);
+    m.s_z = orig_sz - eps;
+    let (lm, _) = model::forward(&m, &tokens, &targets);
+    m.s_z = orig_sz;
+    let err_sz = rel_err(grads.s_z, (lp - lm) / (2.0f64 * eps));
+    assert!(err_sz < 1e-6f64, "s_z gradcheck failed");
+
+    // Check every tensor across embeddings, head, and both layers!
+    assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.w_tok, 0usize, 0usize, 48usize) < 1e-6f64);
+    assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.w_pos, 1usize, 0usize, 40usize) < 1e-6f64);
+    assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.w_out, 2usize, 0usize, 48usize) < 1e-6f64);
+
+    let mut l: usize = 0usize;
+    while l < 2usize {
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].wq, 3usize, l, 32usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].wk, 4usize, l, 32usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].wv, 5usize, l, 32usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].wo, 6usize, l, 32usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].s_qk, 7usize, l, 2usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].alpha_attn, 8usize, l, 8usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].wu, 9usize, l, 32usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].wv_mlp, 10usize, l, 32usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].wd, 11usize, l, 32usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].alpha_mlp, 12usize, l, 8usize) < 1e-6f64);
+        l += 1usize;
+    }
+
+    // Verify 20 Muon steps drive loss down dramatically on a single sequence
+    let mut opt = model::init_opt_state(&m.cfg);
+    let mut step: usize = 0usize;
+    let mut last_loss = loss0;
+    while step < 20usize {
+        let (ls, c) = model::forward(&m, &tokens, &targets);
+        last_loss = ls;
+        let mut g = model::zero_grads(&m.cfg);
+        model::backward_accum(&m, &c, &targets, 1.0f64, &mut g);
+        model::optimizer_step(&mut m, &g, &mut opt, 0.05f64, 0.02f64, true);
+        step += 1usize;
+    }
+    let (loss_final, _) = model::forward(&m, &tokens, &targets);
+    assert!(loss_final < loss0 * 0.25f64, "Muon training failed to reduce loss");
+
+    // Verify checkpoint serialization round-trip preserves exact loss
+    let ckpt = model::serialize_model(&m);
+    let m2 = model::deserialize_model(&ckpt);
+    let (loss_rt, _) = model::forward(&m2, &tokens, &targets);
+    assert!(math::f64_abs(loss_rt - loss_final) < 1e-4f64, "checkpoint round-trip mismatch");
+}

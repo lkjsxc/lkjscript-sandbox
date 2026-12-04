@@ -1,0 +1,282 @@
+//! Pure-lkjscript pretraining loop for the Hyperspherical Residual Transformer (nGPT) + Muon.
+//!
+//! Capabilities:
+//! - `out`: Stdout for live progress
+//! - `args`: Arguments (`<train_file> <ckpt_out> <log_csv> <use_muon:0|1> <steps> <batch_size> <seed>`)
+//! - `datadir`: Directory containing training file & `val_balanced.tsv`
+//! - `outdir`: Directory where checkpoints and loss CSV curves are written
+//! - `clock`: Clock for exact wall-time measurement
+
+mod math;
+mod tokenizer;
+mod model;
+
+fn unescape_line(raw: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1usize < raw.len() {
+            let nxt = raw[i + 1usize];
+            if nxt == b'n' { out.push(b'\n'); i += 2usize; continue; }
+            if nxt == b't' { out.push(b'\t'); i += 2usize; continue; }
+            if nxt == b'\\' { out.push(b'\\'); i += 2usize; continue; }
+        }
+        out.push(raw[i]);
+        i += 1usize;
+    }
+    out
+}
+
+fn load_plain_docs(dir: &mut Directory, name: &str, max_len: usize) -> Vec<Vec<usize>> {
+    let mut f = match dir.open(name) {
+        Ok(file) => file,
+        Err(_) => panic!("failed to open train file"),
+    };
+    let bytes = f.read_to_end().unwrap();
+    let mut docs: Vec<Vec<usize>> = Vec::new();
+    let mut start: usize = 0usize;
+    let mut i: usize = 0usize;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'\n' {
+            if i > start {
+                let raw = unescape_line(&bytes[start..i]);
+                let mut toks = tokenizer::encode_bytes(&raw, true, true);
+                if toks.len() > max_len + 1usize {
+                    toks.truncate(max_len + 1usize);
+                }
+                if toks.len() >= 3usize {
+                    docs.push(toks);
+                }
+            }
+            start = i + 1usize;
+        }
+        i += 1usize;
+    }
+    docs
+}
+
+fn domain_id(dom: &[u8]) -> usize {
+    if dom.len() >= 4usize && dom[0usize] == b'p' && dom[1usize] == b'r' { return 0usize; } // prose
+    if dom.len() >= 4usize && dom[0usize] == b'c' && dom[1usize] == b'a' { return 1usize; } // calc
+    if dom.len() >= 2usize && dom[0usize] == b'k' && dom[1usize] == b'v' { return 2usize; } // kv
+    if dom.len() >= 4usize && dom[0usize] == b'r' && dom[1usize] == b'e' { return 3usize; } // read_file
+    4usize // multi_tool
+}
+
+struct ValSet {
+    docs: Vec<Vec<usize>>,
+    domains: Vec<usize>,
+}
+
+fn load_val_tsv(dir: &mut Directory, name: &str, max_len: usize) -> ValSet {
+    let mut f = match dir.open(name) {
+        Ok(file) => file,
+        Err(_) => panic!("failed to open val file"),
+    };
+    let bytes = f.read_to_end().unwrap();
+    let mut docs: Vec<Vec<usize>> = Vec::new();
+    let mut domains: Vec<usize> = Vec::new();
+    let mut start: usize = 0usize;
+    let mut i: usize = 0usize;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'\n' {
+            if i > start {
+                let mut tab: usize = i;
+                let mut j = start;
+                while j < i {
+                    if bytes[j] == b'\t' { tab = j; break; }
+                    j += 1usize;
+                }
+                if tab < i {
+                    let dom = domain_id(&bytes[start..tab]);
+                    let raw = unescape_line(&bytes[tab + 1usize..i]);
+                    let mut toks = tokenizer::encode_bytes(&raw, true, true);
+                    if toks.len() > max_len + 1usize {
+                        toks.truncate(max_len + 1usize);
+                    }
+                    if toks.len() >= 3usize {
+                        docs.push(toks);
+                        domains.push(dom);
+                    }
+                }
+            }
+            start = i + 1usize;
+        }
+        i += 1usize;
+    }
+    ValSet { docs, domains }
+}
+
+fn eval_val_loss(m: &model::ModelParams, val: &ValSet, max_eval: usize) -> (f64, Vec<f64>) {
+    let mut total_loss: f64 = 0.0f64;
+    let mut total_n: usize = 0usize;
+    let mut dom_loss: Vec<f64> = vec![0.0f64; 5usize];
+    let mut dom_n: Vec<usize> = vec![0usize; 5usize];
+    let n_docs = val.docs.len();
+    let step = if max_eval > 0usize && n_docs > max_eval { n_docs / max_eval } else { 1usize };
+    let mut idx: usize = 0usize;
+    while idx < n_docs {
+        let toks = &val.docs[idx];
+        let t_len = toks.len() - 1usize;
+        let (loss, _) = model::forward(m, &toks[0usize..t_len], &toks[1usize..t_len + 1usize]);
+        total_loss += loss;
+        total_n += 1usize;
+        let dm = val.domains[idx];
+        dom_loss[dm] = dom_loss[dm] + loss;
+        dom_n[dm] = dom_n[dm] + 1usize;
+        idx += step;
+    }
+    let mut per_dom: Vec<f64> = vec![0.0f64; 5usize];
+    let mut d: usize = 0usize;
+    while d < 5usize {
+        if dom_n[d] > 0usize {
+            per_dom[d] = dom_loss[d] / (dom_n[d] as f64);
+        }
+        d += 1usize;
+    }
+    let mean = if total_n > 0usize { total_loss / (total_n as f64) } else { 0.0f64 };
+    (mean, per_dom)
+}
+
+fn parse_usize_arg(raw: &[u8]) -> usize {
+    let s = std::str::from_utf8(raw).unwrap();
+    s.parse::<usize>().unwrap()
+}
+
+fn arg_str(raw: &[u8]) -> String {
+    std::str::from_utf8(raw).unwrap().to_string()
+}
+
+pub fn main(mut out: Stdout, mut args_cap: Arguments, mut datadir: Directory, mut outdir: Directory, mut clock: Clock) {
+    let argv = args_cap.args();
+    if argv.len() < 7usize {
+        out.write("usage: train <train_file> <ckpt_out> <log_csv> <use_muon:0|1> <steps> <batch_size> <seed>\n".as_bytes());
+        return;
+    }
+    let train_name = arg_str(&argv[0usize]);
+    let ckpt_name = arg_str(&argv[1usize]);
+    let csv_name = arg_str(&argv[2usize]);
+    let use_muon = parse_usize_arg(&argv[3usize]) != 0usize;
+    let total_steps = parse_usize_arg(&argv[4usize]);
+    let batch_size = parse_usize_arg(&argv[5usize]);
+    let seed = parse_usize_arg(&argv[6usize]) as u64;
+
+    let cfg = model::ModelConfig {
+        vocab_size: tokenizer::VOCAB_SIZE,
+        d_model: 96usize,
+        n_layers: 3usize,
+        n_heads: 4usize,
+        d_ff: 192usize,
+        max_seq_len: 112usize,
+    };
+    let n_params = cfg.param_count();
+    let max_seq = cfg.max_seq_len;
+
+    let train_docs = load_plain_docs(&mut datadir, train_name.as_str(), max_seq);
+    let val_set = load_val_tsv(&mut datadir, "val_balanced.tsv", max_seq);
+    let n_train = train_docs.len();
+    let n_val = val_set.docs.len();
+    let opt_label = if use_muon { "Muon+AdamW" } else { "AdamW" };
+    let hdr = format!(
+        "[train] file={train_name} opt={opt_label} params={n_params} steps={total_steps} batch={batch_size} seed={seed} n_train={n_train} n_val={n_val}\n"
+    );
+    out.write(hdr.as_bytes());
+
+    let mut m = model::init_model(cfg, seed);
+    let mut opt = model::init_opt_state(&m.cfg);
+    let mut rng = math::Rng::new(seed.wrapping_add(1337u64));
+
+    let mut order: Vec<usize> = Vec::new();
+    let mut oi: usize = 0usize;
+    while oi < n_train { order.push(oi); oi += 1usize; }
+    rng.shuffle_usize(&mut order);
+    let mut cursor: usize = 0usize;
+
+    let mut csv_log = String::from("step,tokens_seen,elapsed_ms,train_loss,val_loss,val_prose,val_calc,val_kv,val_read,val_multi\n");
+    let t_start = clock.nanoseconds().unwrap();
+
+    // Step 0 baseline validation (50 balanced docs: 10 per domain; full 250 at final step)
+    let (v0, v0_dom) = eval_val_loss(&m, &val_set, 50usize);
+    let v0_s = math::fmt_f64(v0, 4usize);
+    let vp0 = math::fmt_f64(v0_dom[0usize], 4usize);
+    let vc0 = math::fmt_f64(v0_dom[1usize], 4usize);
+    let vk0 = math::fmt_f64(v0_dom[2usize], 4usize);
+    let vr0 = math::fmt_f64(v0_dom[3usize], 4usize);
+    let vm0 = math::fmt_f64(v0_dom[4usize], 4usize);
+    let line0 = format!("0,0,0,{v0_s},{v0_s},{vp0},{vc0},{vk0},{vr0},{vm0}\n");
+    csv_log.push_str(line0.as_str());
+    let msg0 = format!("step=0 tokens=0 val_loss={v0_s} (prose={vp0} calc={vc0} kv={vk0} read={vr0} multi={vm0})\n");
+    out.write(msg0.as_bytes());
+
+    let warmup_steps: usize = if total_steps >= 40usize { 20usize } else { 2usize };
+    let peak_lr_muon: f64 = 0.045f64;
+    let peak_lr_adam: f64 = 0.012f64;
+    let eval_every: usize = if total_steps >= 100usize { 50usize } else { total_steps };
+
+    let mut tokens_seen: usize = 0usize;
+    let mut ema_train_loss: f64 = v0;
+    let mut step: usize = 1usize;
+    while step <= total_steps {
+        // Cosine schedule with linear warmup (floor = 10% of peak)
+        let lr_mult = if step <= warmup_steps {
+            (step as f64) / (warmup_steps as f64)
+        } else {
+            let prog = ((step - warmup_steps) as f64) / ((total_steps - warmup_steps) as f64);
+            0.1f64 + 0.9f64 * 0.5f64 * (1.0f64 + math::f64_cos(math::PI * prog))
+        };
+        let lr_m = peak_lr_muon * lr_mult;
+        let lr_a = peak_lr_adam * lr_mult;
+
+        let mut grads = model::zero_grads(&m.cfg);
+        let mut batch_loss: f64 = 0.0f64;
+        let inv_b = 1.0f64 / (batch_size as f64);
+        let mut b: usize = 0usize;
+        while b < batch_size {
+            if cursor >= n_train {
+                rng.shuffle_usize(&mut order);
+                cursor = 0usize;
+            }
+            let doc_idx = order[cursor];
+            cursor += 1usize;
+            let toks = &train_docs[doc_idx];
+            let t_len = toks.len() - 1usize;
+            tokens_seen += t_len;
+            let (loss, cache) = model::forward(&m, &toks[0usize..t_len], &toks[1usize..t_len + 1usize]);
+            batch_loss += loss * inv_b;
+            model::backward_accum(&m, &cache, &toks[1usize..t_len + 1usize], inv_b, &mut grads);
+            b += 1usize;
+        }
+        ema_train_loss = 0.9f64 * ema_train_loss + 0.1f64 * batch_loss;
+        model::optimizer_step(&mut m, &grads, &mut opt, lr_m, lr_a, use_muon);
+
+        if step % eval_every == 0usize || step == total_steps {
+            let eval_n = if step == total_steps { 0usize } else { 50usize };
+            let (vl, v_dom) = eval_val_loss(&m, &val_set, eval_n);
+            let elapsed_ms = (clock.nanoseconds().unwrap() - t_start) / 1_000_000usize;
+            let tl_s = math::fmt_f64(ema_train_loss, 4usize);
+            let vl_s = math::fmt_f64(vl, 4usize);
+            let vp = math::fmt_f64(v_dom[0usize], 4usize);
+            let vc = math::fmt_f64(v_dom[1usize], 4usize);
+            let vk = math::fmt_f64(v_dom[2usize], 4usize);
+            let vr = math::fmt_f64(v_dom[3usize], 4usize);
+            let vm = math::fmt_f64(v_dom[4usize], 4usize);
+            let row = format!("{step},{tokens_seen},{elapsed_ms},{tl_s},{vl_s},{vp},{vc},{vk},{vr},{vm}\n");
+            csv_log.push_str(row.as_str());
+            let msg = format!(
+                "step={step}/{total_steps} tokens={tokens_seen} elapsed_ms={elapsed_ms} train={tl_s} val={vl_s} (prose={vp} calc={vc} kv={vk} read={vr} multi={vm})\n"
+            );
+            out.write(msg.as_bytes());
+        }
+        step += 1usize;
+    }
+
+    // Save checkpoint and CSV log
+    let ckpt_bytes = model::serialize_model(&m);
+    let mut ckpt_f = outdir.create(ckpt_name.as_str()).unwrap();
+    ckpt_f.write_all(&ckpt_bytes).unwrap();
+    let mut csv_f = outdir.create(csv_name.as_str()).unwrap();
+    csv_f.write_all(csv_log.as_bytes()).unwrap();
+    let ckpt_len = ckpt_bytes.len();
+    let done_msg = format!("[train] saved checkpoint {ckpt_name} ({ckpt_len} bytes) and {csv_name}\n");
+    out.write(done_msg.as_bytes());
+}

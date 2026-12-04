@@ -1,0 +1,26 @@
+{
+  "public_domain_source": {
+    "name": "William Shakespeare (tinyshakespeare / Project Gutenberg)",
+    "license": "Public Domain (US)",
+    "bytes": 1115394,
+    "sha256": "86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed"
+  },
+  "generated_files": {
+    "data/candidates.tsv": {
+      "sha256": "d0fe901c3a9fd5e4dee73e29325f0dd7fb4a3cfedc21cd0669b9f62ae84575b4",
+      "bytes": 397274
+    },
+    "data/val_balanced.tsv": {
+      "sha256": "917dc4c6e1cb25f1d172c2621c06dbbb98c175968a8329ec9a7b5595a65c3074",
+      "bytes": 18095
+    },
+    "data/agent_tasks.tsv": {
+      "sha256": "64a18fc4eb34209877dabda1852907f2e2ec1548354ac8c1740bca0a35e2b2a1",
+      "bytes": 2206
+    },
+    "data/memory_bank.tsv": {
+      "sha256": "34c44c8866b14aed7de7725ff572d52309a91e1d509a0ce18baf5b0298d5cc65",
+      "bytes": 5937
+    }
+  }
+}

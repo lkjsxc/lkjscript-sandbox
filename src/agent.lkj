@@ -1,0 +1,669 @@
+//! Benign deterministic tool-using agent driven by our pure-lkjscript nGPT checkpoint,
+//! with optional e-means quantized episodic memory evaluation.
+//!
+//! Confined capabilities:
+//! - `fixtures: ReadDirectory` strictly confines `read_file` to the fixture directory
+//!   at the kernel level (openat2 RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS, read-only).
+//! - Local deterministic `calc` (recursive-descent integer evaluator) and in-memory `kv` store.
+
+mod math;
+mod tokenizer;
+mod emeans;
+mod model;
+
+// ---------------- Deterministic Calculator Tool ----------------
+
+struct CalcParser {
+    bytes: Vec<u8>,
+    pos: usize,
+    err: bool,
+}
+
+impl CalcParser {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos] == b' ' {
+            self.pos += 1usize;
+        }
+    }
+
+    fn peek(&self) -> u8 {
+        if self.pos < self.bytes.len() { self.bytes[self.pos] } else { 0u8 }
+    }
+
+    fn parse_expr(&mut self) -> i64 {
+        let mut val = self.parse_term();
+        loop {
+            self.skip_ws();
+            let ch = self.peek();
+            if ch == b'+' {
+                self.pos += 1usize;
+                let rhs = self.parse_term();
+                val = val.wrapping_add(rhs);
+            } else if ch == b'-' {
+                self.pos += 1usize;
+                let rhs = self.parse_term();
+                val = val.wrapping_sub(rhs);
+            } else {
+                break;
+            }
+        }
+        val
+    }
+
+    fn parse_term(&mut self) -> i64 {
+        let mut val = self.parse_factor();
+        loop {
+            self.skip_ws();
+            let ch = self.peek();
+            if ch == b'*' {
+                self.pos += 1usize;
+                let rhs = self.parse_factor();
+                val = val.wrapping_mul(rhs);
+            } else if ch == b'/' {
+                self.pos += 1usize;
+                let rhs = self.parse_factor();
+                if rhs == 0i64 {
+                    self.err = true;
+                    return 0i64;
+                }
+                val = val / rhs;
+            } else {
+                break;
+            }
+        }
+        val
+    }
+
+    fn parse_factor(&mut self) -> i64 {
+        self.skip_ws();
+        let ch = self.peek();
+        if ch == b'-' {
+            self.pos += 1usize;
+            return -self.parse_factor();
+        }
+        if ch == b'(' {
+            self.pos += 1usize;
+            let v = self.parse_expr();
+            self.skip_ws();
+            if self.peek() == b')' {
+                self.pos += 1usize;
+            } else {
+                self.err = true;
+            }
+            return v;
+        }
+        let mut acc: i64 = 0i64;
+        let mut digits: usize = 0usize;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b >= b'0' && b <= b'9' {
+                acc = acc.wrapping_mul(10i64).wrapping_add((b - b'0') as i64);
+                self.pos += 1usize;
+                digits += 1usize;
+            } else {
+                break;
+            }
+        }
+        if digits == 0usize {
+            self.err = true;
+        }
+        acc
+    }
+}
+
+fn tool_calc(expr: &str) -> String {
+    let raw = expr.as_bytes();
+    let mut b: Vec<u8> = Vec::new();
+    let mut i: usize = 0usize;
+    while i < raw.len() { b.push(raw[i]); i += 1usize; }
+    let mut parser = CalcParser { bytes: b, pos: 0usize, err: false };
+    let val = parser.parse_expr();
+    parser.skip_ws();
+    if parser.err || parser.pos != parser.bytes.len() {
+        return "ERR_CALC".to_string();
+    }
+    format!("{val}")
+}
+
+// ---------------- Deterministic Key-Value Store Tool ----------------
+
+struct KvEntry {
+    key: String,
+    val: String,
+}
+
+struct KvStore {
+    entries: Vec<KvEntry>,
+}
+
+impl KvStore {
+    fn new() -> KvStore {
+        KvStore { entries: Vec::new() }
+    }
+
+    fn set(&mut self, key: &str, val: &str) -> String {
+        let mut i: usize = 0usize;
+        while i < self.entries.len() {
+            if self.entries[i].key.as_str() == key {
+                self.entries[i].val = val.to_string();
+                return "OK".to_string();
+            }
+            i += 1usize;
+        }
+        self.entries.push(KvEntry { key: key.to_string(), val: val.to_string() });
+        "OK".to_string()
+    }
+
+    fn get(&self, key: &str) -> String {
+        let mut i: usize = 0usize;
+        while i < self.entries.len() {
+            if self.entries[i].key.as_str() == key {
+                return self.entries[i].val.clone();
+            }
+            i += 1usize;
+        }
+        "ERR_NOT_FOUND".to_string()
+    }
+}
+
+// ---------------- Confined Fixture Reader Tool ----------------
+
+fn is_safe_filename(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.len() == 0usize || b.len() > 64usize {
+        return false;
+    }
+    let mut i: usize = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        let ok = (c >= b'a' && c <= b'z')
+            || (c >= b'A' && c <= b'Z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'_' || c == b'-' || c == b'.';
+        if !ok { return false; }
+        if c == b'.' && i + 1usize < b.len() && b[i + 1usize] == b'.' {
+            return false;
+        }
+        i += 1usize;
+    }
+    true
+}
+
+fn tool_read_file(fixtures: &mut ReadDirectory, name: &str) -> String {
+    if !is_safe_filename(name) {
+        return "ERR_BAD_NAME".to_string();
+    }
+    let mut f = match fixtures.open(name) {
+        Ok(file) => file,
+        Err(_) => return "ERR_NO_FILE".to_string(),
+    };
+    let bytes = match f.read_to_end() {
+        Ok(b) => b,
+        Err(_) => return "ERR_READ".to_string(),
+    };
+    let mut clean: Vec<u8> = Vec::new();
+    let mut i: usize = 0usize;
+    while i < bytes.len() && i < 64usize {
+        let c = bytes[i];
+        if c == b'\n' || c == b'\r' {
+            break;
+        }
+        clean.push(c);
+        i += 1usize;
+    }
+    match std::str::from_utf8(&clean) {
+        Ok(s) => s.to_string(),
+        Err(_) => "ERR_UTF8".to_string(),
+    }
+}
+
+// ---------------- Helpers & Parsing ----------------
+
+fn unescape_line(raw: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1usize < raw.len() {
+            let nxt = raw[i + 1usize];
+            if nxt == b'n' { out.push(b'\n'); i += 2usize; continue; }
+            if nxt == b't' { out.push(b'\t'); i += 2usize; continue; }
+            if nxt == b'\\' { out.push(b'\\'); i += 2usize; continue; }
+        }
+        out.push(raw[i]);
+        i += 1usize;
+    }
+    out
+}
+
+fn trim_ascii(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut lo: usize = 0usize;
+    let mut hi: usize = b.len();
+    while lo < hi && (b[lo] == b' ' || b[lo] == b'\r' || b[lo] == b'\n' || b[lo] == b'\t') {
+        lo += 1usize;
+    }
+    while hi > lo && (b[hi - 1usize] == b' ' || b[hi - 1usize] == b'\r' || b[hi - 1usize] == b'\n' || b[hi - 1usize] == b'\t') {
+        hi -= 1usize;
+    }
+    std::str::from_utf8(&b[lo..hi]).unwrap().to_string()
+}
+
+fn split_once_space(s: &str) -> (String, String) {
+    let b = s.as_bytes();
+    let mut i: usize = 0usize;
+    while i < b.len() {
+        if b[i] == b' ' {
+            let left = std::str::from_utf8(&b[0usize..i]).unwrap().to_string();
+            let right = if i + 1usize < b.len() {
+                std::str::from_utf8(&b[i + 1usize..b.len()]).unwrap().to_string()
+            } else {
+                String::new()
+            };
+            return (left, trim_ascii(right.as_str()));
+        }
+        i += 1usize;
+    }
+    (s.to_string(), String::new())
+}
+
+struct AgentTask {
+    domain: String,
+    prompt: String,
+    expected_tool: String,
+    expected_arg: String,
+    expected_ans: String,
+}
+
+fn load_tasks(dir: &mut ReadDirectory, name: &str) -> Vec<AgentTask> {
+    let mut f = dir.open(name).unwrap();
+    let bytes = f.read_to_end().unwrap();
+    let mut tasks: Vec<AgentTask> = Vec::new();
+    let mut start: usize = 0usize;
+    let mut i: usize = 0usize;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'\n' {
+            if i > start {
+                let line = std::str::from_utf8(&bytes[start..i]).unwrap();
+                let mut fields: Vec<String> = Vec::new();
+                let lb = line.as_bytes();
+                let mut fs: usize = 0usize;
+                let mut k: usize = 0usize;
+                while k <= lb.len() {
+                    if k == lb.len() || lb[k] == b'\t' {
+                        fields.push(std::str::from_utf8(&lb[fs..k]).unwrap().to_string());
+                        fs = k + 1usize;
+                    }
+                    k += 1usize;
+                }
+                if fields.len() >= 5usize {
+                    tasks.push(AgentTask {
+                        domain: fields[0usize].clone(),
+                        prompt: fields[1usize].clone(),
+                        expected_tool: fields[2usize].clone(),
+                        expected_arg: fields[3usize].clone(),
+                        expected_ans: fields[4usize].clone(),
+                    });
+                }
+            }
+            start = i + 1usize;
+        }
+        i += 1usize;
+    }
+    tasks
+}
+
+struct MemoryItem {
+    domain: String,
+    query: String,
+    trace: String,
+}
+
+fn load_memory_bank(dir: &mut ReadDirectory, name: &str) -> Vec<MemoryItem> {
+    let mut f = dir.open(name).unwrap();
+    let bytes = f.read_to_end().unwrap();
+    let mut items: Vec<MemoryItem> = Vec::new();
+    let mut start: usize = 0usize;
+    let mut i: usize = 0usize;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'\n' {
+            if i > start {
+                let lb = &bytes[start..i];
+                let mut tabs: Vec<usize> = Vec::new();
+                let mut k: usize = 0usize;
+                while k < lb.len() {
+                    if lb[k] == b'\t' { tabs.push(k); }
+                    k += 1usize;
+                }
+                if tabs.len() >= 2usize {
+                    let dom = std::str::from_utf8(&lb[0usize..tabs[0usize]]).unwrap().to_string();
+                    let q_raw = unescape_line(&lb[tabs[0usize] + 1usize..tabs[1usize]]);
+                    let t_raw = unescape_line(&lb[tabs[1usize] + 1usize..lb.len()]);
+                    let q = std::str::from_utf8(&q_raw).unwrap().to_string();
+                    let tr = std::str::from_utf8(&t_raw).unwrap().to_string();
+                    items.push(MemoryItem { domain: dom, query: q, trace: tr });
+                }
+            }
+            start = i + 1usize;
+        }
+        i += 1usize;
+    }
+    items
+}
+
+/// Generate one line (up to '\n' or <EOS> or max_chars) greedily from `model`.
+fn generate_line(m: &model::ModelParams, ctx: &mut Vec<usize>, max_chars: usize) -> (String, bool) {
+    let mut out_bytes: Vec<u8> = Vec::new();
+    let mut hit_eos = false;
+    let mut step: usize = 0usize;
+    while step < max_chars {
+        let nxt = model::predict_next_greedy(m, ctx);
+        ctx.push(nxt);
+        if nxt == tokenizer::TOK_EOS {
+            hit_eos = true;
+            break;
+        }
+        if nxt == 10usize { // '\n'
+            break;
+        }
+        if nxt >= 4usize && nxt < 128usize {
+            out_bytes.push(nxt as u8);
+        }
+        step += 1usize;
+    }
+    let line = match std::str::from_utf8(&out_bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => String::new(),
+    };
+    (line, hit_eos)
+}
+
+fn append_text_tokens(ctx: &mut Vec<usize>, text: &str) {
+    let extra = tokenizer::encode_str(text, false, false);
+    let mut i: usize = 0usize;
+    while i < extra.len() {
+        ctx.push(extra[i]);
+        i += 1usize;
+    }
+}
+
+struct TaskOutcome {
+    parse_valid: bool,
+    first_tool_ok: bool,
+    first_arg_ok: bool,
+    ans_exact: bool,
+    mem_domain_hit: bool,
+    pred_ans: String,
+    transcript: String,
+}
+
+fn run_single_task(
+    m: &model::ModelParams,
+    task: &AgentTask,
+    fixtures: &mut ReadDirectory,
+    mem_centroids: &[f32],
+    mem_proto_domains: &[String],
+    mem_k: usize,
+    mem_d: usize,
+) -> TaskOutcome {
+    // Evaluate e-means quantized episodic memory retrieval for this task query
+    let q_emb = tokenizer::embed_text_sphere(task.prompt.as_bytes(), mem_d);
+    let mut best_c: usize = 0usize;
+    let mut best_sim: f32 = -1e30f32;
+    let mut c: usize = 0usize;
+    while c < mem_k {
+        let off = c * mem_d;
+        let mut dot: f32 = 0.0f32;
+        let mut j: usize = 0usize;
+        while j < mem_d {
+            dot += q_emb[j] * mem_centroids[off + j];
+            j += 1usize;
+        }
+        if dot > best_sim {
+            best_sim = dot;
+            best_c = c;
+        }
+        c += 1usize;
+    }
+    let mem_domain_hit = mem_proto_domains[best_c].as_str() == task.domain.as_str();
+
+    // Pure pretrained-LLM autoregressive agent loop
+    let mut kv = KvStore::new();
+    let mut ctx = tokenizer::encode_str(task.prompt.as_str(), true, false);
+    ctx.push(10usize); // '\n'
+
+    let mut transcript = format!("{}\n", task.prompt);
+    let mut parse_valid = false;
+    let mut saw_first_call = false;
+    let mut first_tool_ok = false;
+    let mut first_arg_ok = false;
+    let mut pred_ans = String::new();
+
+    let mut turn: usize = 0usize;
+    while turn < 5usize {
+        let (raw_line, hit_eos) = generate_line(m, &mut ctx, 40usize);
+        let line = trim_ascii(raw_line.as_str());
+        transcript.push_str(line.as_str());
+        transcript.push_str("\n");
+
+        if line.starts_with("CALL ") {
+            let rest = trim_ascii(&line.as_str()[5usize..line.len()]);
+            let (tool_name, tool_arg) = split_once_space(rest.as_str());
+            if !saw_first_call {
+                saw_first_call = true;
+                first_tool_ok = tool_name.as_str() == task.expected_tool.as_str();
+                first_arg_ok = first_tool_ok && (tool_arg.as_str() == task.expected_arg.as_str());
+            }
+            let obs = if tool_name.as_str() == "calc" {
+                tool_calc(tool_arg.as_str())
+            } else if tool_name.as_str() == "kv_set" {
+                let (k_arg, v_arg) = split_once_space(tool_arg.as_str());
+                kv.set(k_arg.as_str(), v_arg.as_str())
+            } else if tool_name.as_str() == "kv_get" {
+                kv.get(tool_arg.as_str())
+            } else if tool_name.as_str() == "read_file" {
+                tool_read_file(fixtures, tool_arg.as_str())
+            } else {
+                "ERR_UNKNOWN_TOOL".to_string()
+            };
+            let obs_line = format!("OBS {obs}\n");
+            transcript.push_str(obs_line.as_str());
+            append_text_tokens(&mut ctx, obs_line.as_str());
+        } else if line.starts_with("ANS ") {
+            parse_valid = true;
+            pred_ans = trim_ascii(&line.as_str()[4usize..line.len()]);
+            break;
+        } else if hit_eos {
+            break;
+        } else {
+            break;
+        }
+        turn += 1usize;
+    }
+
+    let ans_exact = parse_valid && (pred_ans.as_str() == task.expected_ans.as_str());
+    TaskOutcome {
+        parse_valid,
+        first_tool_ok,
+        first_arg_ok,
+        ans_exact,
+        mem_domain_hit,
+        pred_ans,
+        transcript,
+    }
+}
+
+fn arg_str(raw: &[u8]) -> String {
+    std::str::from_utf8(raw).unwrap().to_string()
+}
+
+pub fn main(
+    mut out: Stdout,
+    mut args_cap: Arguments,
+    mut ckptdir: ReadDirectory,
+    mut datadir: ReadDirectory,
+    mut fixtures: ReadDirectory,
+    mut outdir: Directory,
+    mut clock: Clock,
+) {
+    let argv = args_cap.args();
+    if argv.len() < 4usize {
+        out.write("usage: agent <ckpt_file> <tasks_tsv> <memory_tsv> <report_out>\n".as_bytes());
+        return;
+    }
+    let ckpt_name = arg_str(&argv[0usize]);
+    let tasks_name = arg_str(&argv[1usize]);
+    let mem_name = arg_str(&argv[2usize]);
+    let report_name = arg_str(&argv[3usize]);
+
+    let t0 = clock.nanoseconds().unwrap();
+    let mut ckpt_f = ckptdir.open(ckpt_name.as_str()).unwrap();
+    let ckpt_bytes = ckpt_f.read_to_end().unwrap();
+    let m = model::deserialize_model(&ckpt_bytes);
+    let tasks = load_tasks(&mut datadir, tasks_name.as_str());
+    let mem_items = load_memory_bank(&mut datadir, mem_name.as_str());
+
+    // Second real use of e-means: quantize 64-entry episodic memory bank into k=8 spherical centroids
+    let mem_d: usize = 32usize;
+    let mem_k: usize = 8usize;
+    let mem_n = mem_items.len();
+    let mut mem_emb: Vec<f32> = vec![0.0f32; mem_n * mem_d];
+    let mut mi: usize = 0usize;
+    while mi < mem_n {
+        let v = tokenizer::embed_text_sphere(mem_items[mi].query.as_bytes(), mem_d);
+        let mut j: usize = 0usize;
+        while j < mem_d { mem_emb[mi * mem_d + j] = v[j]; j += 1usize; }
+        mi += 1usize;
+    }
+    let em_cfg = emeans::EmeansConfig {
+        d: mem_d,
+        k: mem_k,
+        nepochs: 5.0f64,
+        batch_size: 16usize,
+        alpha0: 0.0f64,
+        batch_law: emeans::BATCH_LAW_THROUGHPUT,
+        revival_mode: emeans::REVIVAL_COST,
+        unused_threshold: emeans::UNUSED_THRESHOLD_DEFAULT,
+        spherical: true,
+        closing_handover: true,
+        seed: 777u64,
+    };
+    let empty_f32: Vec<f32> = Vec::new();
+    let empty_perms: Vec<Vec<usize>> = Vec::new();
+    let empty_f64: Vec<f64> = Vec::new();
+    let em_mem = emeans::train_emeans(&em_cfg, &mem_emb, mem_n, &empty_f32, &empty_f32, &empty_perms, &empty_f64);
+    let (mem_em_mse, mem_assign) = emeans::evaluate_mse(&mem_emb, mem_n, &em_mem.centroids, mem_k, mem_d, true);
+
+    // Random prototype baseline for episodic memory quantization (same k=8 budget)
+    let mut rng_m = math::Rng::new(777u64);
+    let mut rperm: Vec<usize> = Vec::new();
+    mi = 0usize;
+    while mi < mem_n { rperm.push(mi); mi += 1usize; }
+    rng_m.shuffle_usize(&mut rperm);
+    let mut rand_centroids: Vec<f32> = vec![0.0f32; mem_k * mem_d];
+    let mut rc: usize = 0usize;
+    while rc < mem_k {
+        let mut j: usize = 0usize;
+        while j < mem_d {
+            rand_centroids[rc * mem_d + j] = mem_emb[rperm[rc] * mem_d + j];
+            j += 1usize;
+        }
+        rc += 1usize;
+    }
+    let (mem_rand_mse, _) = emeans::evaluate_mse(&mem_emb, mem_n, &rand_centroids, mem_k, mem_d, true);
+
+    // Assign each e-means centroid its majority domain label from its cluster members
+    let mut mem_proto_domains: Vec<String> = Vec::new();
+    let mut c: usize = 0usize;
+    while c < mem_k {
+        let mut dom_cnt: Vec<usize> = vec![0usize; 4usize];
+        mi = 0usize;
+        while mi < mem_n {
+            if mem_assign[mi] == c {
+                let dm = mem_items[mi].domain.as_str();
+                if dm == "calc" { dom_cnt[0usize] = dom_cnt[0usize] + 1usize; }
+                else if dm == "kv" { dom_cnt[1usize] = dom_cnt[1usize] + 1usize; }
+                else if dm == "read_file" { dom_cnt[2usize] = dom_cnt[2usize] + 1usize; }
+                else { dom_cnt[3usize] = dom_cnt[3usize] + 1usize; }
+            }
+            mi += 1usize;
+        }
+        let mut best_d: usize = 0usize;
+        let mut d_i: usize = 1usize;
+        while d_i < 4usize {
+            if dom_cnt[d_i] > dom_cnt[best_d] { best_d = d_i; }
+            d_i += 1usize;
+        }
+        let dname = if best_d == 0usize { "calc" }
+            else if best_d == 1usize { "kv" }
+            else if best_d == 2usize { "read_file" }
+            else { "multi_tool" };
+        mem_proto_domains.push(dname.to_string());
+        c += 1usize;
+    }
+
+    // Run all 50 fixed benchmark tasks!
+    let mut total_tasks: usize = 0usize;
+    let mut parse_ok_n: usize = 0usize;
+    let mut tool_ok_n: usize = 0usize;
+    let mut arg_ok_n: usize = 0usize;
+    let mut ans_ok_n: usize = 0usize;
+    let mut mem_hit_n: usize = 0usize;
+
+    // Per-domain exact answer counts: [calc, kv, read_file, multi_tool]
+    let mut dom_tot: Vec<usize> = vec![0usize; 4usize];
+    let mut dom_ans: Vec<usize> = vec![0usize; 4usize];
+    let mut dom_tool: Vec<usize> = vec![0usize; 4usize];
+
+    let mut log_buf = String::new();
+    let mut ti: usize = 0usize;
+    while ti < tasks.len() {
+        let task = &tasks[ti];
+        let res = run_single_task(&m, task, &mut fixtures, &em_mem.centroids, &mem_proto_domains, mem_k, mem_d);
+        total_tasks += 1usize;
+        if res.parse_valid { parse_ok_n += 1usize; }
+        if res.first_tool_ok { tool_ok_n += 1usize; }
+        if res.first_arg_ok { arg_ok_n += 1usize; }
+        if res.ans_exact { ans_ok_n += 1usize; }
+        if res.mem_domain_hit { mem_hit_n += 1usize; }
+
+        let dm_idx = if task.domain.as_str() == "calc" { 0usize }
+            else if task.domain.as_str() == "kv" { 1usize }
+            else if task.domain.as_str() == "read_file" { 2usize }
+            else { 3usize };
+        dom_tot[dm_idx] = dom_tot[dm_idx] + 1usize;
+        if res.ans_exact { dom_ans[dm_idx] = dom_ans[dm_idx] + 1usize; }
+        if res.first_tool_ok { dom_tool[dm_idx] = dom_tool[dm_idx] + 1usize; }
+
+        let pass_s = if res.ans_exact { "PASS" } else { "FAIL" };
+        let t_dom = task.domain.as_str();
+        let t_exp = task.expected_ans.as_str();
+        let t_pred = res.pred_ans.as_str();
+        let t_tr = res.transcript.as_str();
+        let entry = format!("--- TASK {ti} [{t_dom}] {pass_s} exp={t_exp} pred={t_pred} ---\n{t_tr}");
+        log_buf.push_str(entry.as_str());
+        ti += 1usize;
+    }
+
+    let elapsed_ms = (clock.nanoseconds().unwrap() - t0) / 1_000_000usize;
+    let mem_em_s = math::fmt_f64(mem_em_mse, 6usize);
+    let mem_rd_s = math::fmt_f64(mem_rand_mse, 6usize);
+    let c_ok = dom_ans[0usize]; let c_tot = dom_tot[0usize]; let c_tl = dom_tool[0usize];
+    let k_ok = dom_ans[1usize]; let k_tot = dom_tot[1usize]; let k_tl = dom_tool[1usize];
+    let r_ok = dom_ans[2usize]; let r_tot = dom_tot[2usize]; let r_tl = dom_tool[2usize];
+    let m_ok = dom_ans[3usize]; let m_tot = dom_tot[3usize]; let m_tl = dom_tool[3usize];
+
+    let summary = format!(
+        "SUMMARY ckpt={ckpt_name} tasks={total_tasks} parse_valid={parse_ok_n}/{total_tasks} \
+         tool_ok={tool_ok_n}/{total_tasks} arg_ok={arg_ok_n}/{total_tasks} ans_exact={ans_ok_n}/{total_tasks} \
+         emeans_mem_routing={mem_hit_n}/{total_tasks} mem_emeans_mse={mem_em_s} mem_rand_mse={mem_rd_s} elapsed_ms={elapsed_ms}\n\
+         BY_DOMAIN calc={c_ok}/{c_tot}(tool={c_tl}) kv={k_ok}/{k_tot}(tool={k_tl}) \
+         read_file={r_ok}/{r_tot}(tool={r_tl}) multi_tool={m_ok}/{m_tot}(tool={m_tl})\n"
+    );
+    let mut full_out = summary.clone();
+    full_out.push_str("\n");
+    full_out.push_str(log_buf.as_str());
+
+    let mut rep_f = outdir.create(report_name.as_str()).unwrap();
+    rep_f.write_all(full_out.as_bytes()).unwrap();
+    out.write(summary.as_bytes());
+}

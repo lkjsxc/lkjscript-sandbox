@@ -1,0 +1,120 @@
+//! Pure-lkjscript ASCII-128 tokenizer + character n-gram hypersphere embedder.
+//!
+//! Token IDs:
+//! - 0: <PAD>
+//! - 1: <BOS>
+//! - 2: <EOS>
+//! - 3: <SEP>
+//! - 4..127: direct ASCII byte value (e.g., '\n' = 10, ' ' = 32, '0' = 48, 'A' = 65, 'a' = 97)
+//!   Any byte >= 128 or in 0..4 is mapped to '?' (63).
+
+use crate::math;
+
+pub const VOCAB_SIZE: usize = 128usize;
+pub const TOK_PAD: usize = 0usize;
+pub const TOK_BOS: usize = 1usize;
+pub const TOK_EOS: usize = 2usize;
+pub const TOK_SEP: usize = 3usize;
+
+pub fn encode_bytes(bytes: &[u8], add_bos: bool, add_eos: bool) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    if add_bos {
+        out.push(TOK_BOS);
+    }
+    let mut i: usize = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i] as usize;
+        if b >= 4usize && b < 128usize {
+            out.push(b);
+        } else {
+            out.push(63usize); // '?'
+        }
+        i += 1usize;
+    }
+    if add_eos {
+        out.push(TOK_EOS);
+    }
+    out
+}
+
+pub fn encode_str(text: &str, add_bos: bool, add_eos: bool) -> Vec<usize> {
+    encode_bytes(text.as_bytes(), add_bos, add_eos)
+}
+
+pub fn decode_tokens(tokens: &[usize]) -> String {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut i: usize = 0usize;
+    while i < tokens.len() {
+        let t = tokens[i];
+        if t == TOK_EOS {
+            break;
+        }
+        if t >= 4usize && t < 128usize {
+            bytes.push(t as u8);
+        }
+        i += 1usize;
+    }
+    match std::str::from_utf8(&bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+fn fnv1a_step(h: u64, b: u8) -> u64 {
+    (h ^ (b as u64)).wrapping_mul(0x0000_0100_0000_01b3u64)
+}
+
+/// Pure-lkjscript deterministic character 2-gram + 3-gram + word-prefix signed feature hashing
+/// projected onto the unit hypersphere S^{d-1}.
+/// Used by e-means for both pretraining corpus curation and agent episodic memory quantization.
+pub fn embed_text_sphere(bytes: &[u8], d: usize) -> Vec<f32> {
+    let mut acc: Vec<f64> = vec![0.0f64; d];
+    let n = bytes.len();
+    let mut i: usize = 0usize;
+    while i < n {
+        let b0 = bytes[i];
+        // Unigram (light weight)
+        let h1 = fnv1a_step(0xcbf2_9ce4_8422_2325u64, b0);
+        let idx1 = (h1 as usize) % d;
+        let sgn1 = if ((h1 >> 32) & 1u64) == 0u64 { 0.25f64 } else { -0.25f64 };
+        acc[idx1] = acc[idx1] + sgn1;
+
+        // Bigram
+        if i + 1usize < n {
+            let h2 = fnv1a_step(h1, bytes[i + 1usize]);
+            let idx2 = ((h2 >> 3) as usize) % d;
+            let sgn2 = if ((h2 >> 33) & 1u64) == 0u64 { 1.0f64 } else { -1.0f64 };
+            acc[idx2] = acc[idx2] + sgn2;
+
+            // Trigram (strongest weight for structural & semantic clustering)
+            if i + 2usize < n {
+                let h3 = fnv1a_step(h2, bytes[i + 2usize]);
+                let idx3 = ((h3 >> 5) as usize) % d;
+                let sgn3 = if ((h3 >> 34) & 1u64) == 0u64 { 1.5f64 } else { -1.5f64 };
+                acc[idx3] = acc[idx3] + sgn3;
+            }
+        }
+        i += 1usize;
+    }
+
+    // L2 normalize onto S^{d-1}
+    let mut norm2: f64 = 0.0f64;
+    let mut j: usize = 0usize;
+    while j < d {
+        norm2 += acc[j] * acc[j];
+        j += 1usize;
+    }
+    let norm = math::f64_sqrt(norm2);
+    let mut out: Vec<f32> = vec![0.0f32; d];
+    if norm > 1e-12f64 {
+        let inv = 1.0f64 / norm;
+        j = 0usize;
+        while j < d {
+            out[j] = (acc[j] * inv) as f32;
+            j += 1usize;
+        }
+    } else if d > 0usize {
+        out[0usize] = 1.0f32;
+    }
+    out
+}
