@@ -38,6 +38,9 @@ def load_csv(path):
                         parsed[k] = float(v)
                     except ValueError:
                         parsed[k] = v
+                # Derive elapsed_s from elapsed_ms
+                if 'elapsed_ms' in parsed:
+                    parsed['elapsed_s'] = parsed['elapsed_ms'] / 1000.0
                 rows.append(parsed)
     except FileNotFoundError:
         pass
@@ -380,8 +383,8 @@ def main():
     # Determine which arms to plot for each chart
     all_arms = sorted(arm_aggregated.keys())
     
-    # Primary arms for val_loss_curve
-    primary_arms = [a for a in all_arms if any(t in a for t in ['emeans_muon', 'random_muon', 'rule_muon', 'emeans_adamw'])]
+    # Primary arms for val_loss_curve - include any *muon* or *adamw* arms
+    primary_arms = [a for a in all_arms if 'muon' in a or 'adamw' in a]
     if not primary_arms:
         primary_arms = all_arms
     
@@ -440,6 +443,36 @@ def main():
                 x_key="mflops",
                 y_key="val_loss",
                 has_mflops=True
+            )
+    
+    # Check if elapsed_s column exists
+    has_elapsed_s = False
+    for arm, agg in arm_aggregated.items():
+        for step, data in agg.items():
+            if 'elapsed_s' in data:
+                has_elapsed_s = True
+                break
+        if has_elapsed_s:
+            break
+    
+    # Generate val_loss_walltime.svg (vs elapsed_s) if available
+    if has_elapsed_s:
+        series_walltime = []
+        for arm in primary_arms:
+            if arm in arm_aggregated:
+                color = COLORS[len(series_walltime) % len(COLORS)]
+                series_walltime.append((arm, color, arm_aggregated[arm], arm_seeds[arm]))
+        
+        if series_walltime:
+            svg_line_chart_with_bands(
+                series_walltime,
+                "Held-out Validation Loss vs Wall-Clock Time (CPU-s)",
+                "Elapsed Wall Time (s)",
+                "Validation Cross-Entropy (nats/token)",
+                os.path.join(out_dir, "val_loss_walltime.svg"),
+                x_key="elapsed_s",
+                y_key="val_loss",
+                has_mflops=False
             )
     
     # Generate val_multi_curve.svg (vs step)

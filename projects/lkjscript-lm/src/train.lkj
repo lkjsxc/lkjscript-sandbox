@@ -436,6 +436,68 @@ fn parse_usize_arg(raw: &[u8]) -> usize {
     s.parse::<usize>().unwrap()
 }
 
+fn parse_f64_arg(raw: &[u8]) -> f64 {
+    let bytes = raw;
+    if bytes.len() == 0usize {
+        panic!("parse_f64_arg: empty input");
+    }
+    let mut i: usize = 0usize;
+    let mut dot_count: usize = 0usize;
+    let mut digit_count: usize = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            dot_count += 1usize;
+        } else if bytes[i] >= b'0' && bytes[i] <= b'9' {
+            digit_count += 1usize;
+        } else {
+            panic!("parse_f64_arg: invalid char in input");
+        }
+        i += 1usize;
+    }
+    if digit_count == 0usize || dot_count > 1usize {
+        panic!("parse_f64_arg: invalid decimal format");
+    }
+    
+    let mut dot_pos: usize = bytes.len();
+    let mut j: usize = 0usize;
+    while j < bytes.len() {
+        if bytes[j] == b'.' {
+            dot_pos = j;
+            break;
+        }
+        j += 1usize;
+    }
+    
+    let mut integer_part: f64 = 0.0f64;
+    let mut k: usize = 0usize;
+    while k < dot_pos {
+        integer_part = integer_part * 10.0f64 + ((bytes[k] - b'0') as f64);
+        k += 1usize;
+    }
+    
+    let mut fractional_part: f64 = 0.0f64;
+    let mut frac_digits: usize = 0usize;
+    let mut k: usize = dot_pos + 1usize;
+    while k < bytes.len() {
+        fractional_part = fractional_part * 10.0f64 + ((bytes[k] - b'0') as f64);
+        frac_digits += 1usize;
+        k += 1usize;
+    }
+    
+    let mut scale: f64 = 1.0f64;
+    let mut s: usize = 0usize;
+    while s < frac_digits {
+        scale = scale * 10.0f64;
+        s += 1usize;
+    }
+    
+    let val: f64 = integer_part + (fractional_part / scale);
+    if val <= 0.0f64 {
+        panic!("parse_f64_arg: value must be positive");
+    }
+    val
+}
+
 fn arg_str(raw: &[u8]) -> String {
     std::str::from_utf8(raw).unwrap().to_string()
 }
@@ -443,7 +505,7 @@ fn arg_str(raw: &[u8]) -> String {
 pub fn main(mut out: Stdout, mut args_cap: Arguments, mut datadir: Directory, mut outdir: Directory, mut clock: Clock) {
     let argv = args_cap.args();
     if argv.len() < 7usize {
-        out.write("usage: train <train_file> <ckpt_out> <log_csv> <use_muon:0|1> <steps> <batch_size> <seed> [mem_mode:0|1] [model_scale:small|medium|large]\n".as_bytes());
+        out.write("usage: train <train_file> <ckpt_out> <log_csv> <use_muon:0|1> <steps> <batch_size> <seed> [mem_mode:0|1] [model_scale:small|medium|large] [peak_lr_adam] [peak_lr_muon]\n".as_bytes());
         return;
     }
     let train_name = arg_str(&argv[0usize]);
@@ -455,6 +517,8 @@ pub fn main(mut out: Stdout, mut args_cap: Arguments, mut datadir: Directory, mu
     let seed = parse_usize_arg(&argv[6usize]) as u64;
     let mem_mode: usize = if argv.len() > 7usize { parse_usize_arg(&argv[7usize]) } else { 0usize };
     let scale = if argv.len() > 8usize { arg_str(&argv[8usize]) } else { "small".to_string() };
+    let peak_lr_adam: f64 = if argv.len() > 9usize { parse_f64_arg(&argv[9usize]) } else { 0.012f64 };
+    let peak_lr_muon: f64 = if argv.len() > 10usize { parse_f64_arg(&argv[10usize]) } else { 0.045f64 };
 
     let mut cfg = model::ModelConfig {
         vocab_size: tokenizer::VOCAB_SIZE,
@@ -504,8 +568,10 @@ pub fn main(mut out: Stdout, mut args_cap: Arguments, mut datadir: Directory, mu
     }
 
     let opt_label = if use_muon { "Muon+AdamW" } else { "AdamW" };
+    let lr_adam_s = math::fmt_f64(peak_lr_adam, 5usize);
+    let lr_muon_s = math::fmt_f64(peak_lr_muon, 5usize);
     let hdr = format!(
-        "[train] file={train_name} opt={opt_label} scale={scale} mem_mode={mem_mode} params={n_params} steps={total_steps} batch={batch_size} seed={seed} n_train={n_train} n_val={n_val}\n"
+        "[train] file={train_name} opt={opt_label} scale={scale} mem_mode={mem_mode} params={n_params} steps={total_steps} batch={batch_size} seed={seed} n_train={n_train} n_val={n_val} lr_adam={lr_adam_s} lr_muon={lr_muon_s}\n"
     );
     out.write(hdr.as_bytes());
 
@@ -539,8 +605,6 @@ pub fn main(mut out: Stdout, mut args_cap: Arguments, mut datadir: Directory, mu
     out.write(msg0.as_bytes());
 
     let warmup_steps: usize = if total_steps >= 40usize { 20usize } else { 2usize };
-    let peak_lr_muon: f64 = 0.045f64;
-    let peak_lr_adam: f64 = 0.012f64;
     let eval_every: usize = if total_steps >= 100usize { 50usize } else { total_steps };
 
     let mut tokens_seen: usize = 0usize;

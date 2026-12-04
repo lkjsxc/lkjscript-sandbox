@@ -261,6 +261,13 @@ def compute_paired_comparisons(arms, seeds, ckpt_dir, agent_dir):
             rows = load_csv_data(ckpt_dir, arm, seed)
             if rows:
                 final = get_final_values(rows)
+                # Derive additional metrics on final row
+                if 'val_loss' in final:
+                    final['ppl'] = exp(final['val_loss'])
+                if 'elapsed_ms' in final:
+                    final['elapsed_s'] = final['elapsed_ms'] / 1000.0
+                if 'step' in final:
+                    final['steps'] = final['step']
                 arm_seed_data[(arm, seed)] = final
     
     # Also get agent data
@@ -276,6 +283,9 @@ def compute_paired_comparisons(arms, seeds, ckpt_dir, agent_dir):
     # For training metrics (from checkpoints)
     training_metrics = ['val_loss', 'ppl', 'val_prose', 'val_calc', 'val_kv', 'val_read', 'val_multi', 
                         'train_loss', 'tokens_seen', 'mflops', 'elapsed_s', 'steps']
+    
+    # All loss metrics are lower-is-better
+    lower_is_better_metrics = {'val_loss', 'train_loss', 'ppl', 'val_prose', 'val_calc', 'val_kv', 'val_read', 'val_multi'}
     
     # For each pair of arms
     for (arm_a, arm_b) in combinations(arms, 2):
@@ -327,8 +337,8 @@ def compute_paired_comparisons(arms, seeds, ckpt_dir, agent_dir):
             else:
                 t_stat = 0.0
             
-            # Win count (for loss: lower is better; for others: higher is better)
-            if metric in ['val_loss', 'train_loss', 'ppl']:
+            # Win count: all loss metrics are lower-is-better
+            if metric in lower_is_better_metrics:
                 wins = sum(1 for a, b in zip(values_a, values_b) if a < b)
             else:
                 wins = sum(1 for a, b in zip(values_a, values_b) if a > b)
