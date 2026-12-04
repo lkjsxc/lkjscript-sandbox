@@ -39,10 +39,11 @@ def append_usage_row(ts, model, thinking, purpose, in_tok, out_tok, tot_tok, dur
                     if line.startswith("| ") and not line.startswith("| #") and not line.startswith("|---"):
                         n += 1
         idx = n + 1
-        clean_purpose = purpose.replace("|", "/").replace("\n", " ").strip()
+        clean_purpose = purpose.replace("|", "/").replace("\n", " ").replace("\r", " ").strip()
+        clean_status = status.replace("|", "/").replace("\n", " ").replace("\r", " ").strip()[:160]
         row = (
             f"| {idx} | {ts} | `{model}` | {thinking} | {clean_purpose} | "
-            f"{in_tok} | {out_tok} | {tot_tok} | {dur_ms} | {status} |\n"
+            f"{in_tok} | {out_tok} | {tot_tok} | {dur_ms} | {clean_status} |\n"
         )
         with open(USAGE_LOG, "a", encoding="utf-8") as uf:
             uf.write(row)
