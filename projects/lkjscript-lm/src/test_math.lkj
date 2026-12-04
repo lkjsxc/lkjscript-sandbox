@@ -1,0 +1,26 @@
+mod math;
+
+#[test]
+fn test_math_accuracy() {
+    // sqrt
+    assert!(math::f64_abs(math::f64_sqrt(2.0f64) - 1.4142135623730951f64) < 1e-14f64);
+    assert!(math::f64_abs(math::f64_sqrt(100.0f64) - 10.0f64) < 1e-14f64);
+    // exp & ln
+    assert!(math::f64_abs(math::f64_exp(1.0f64) - 2.718281828459045f64) < 1e-14f64);
+    assert!(math::f64_abs(math::f64_ln(2.718281828459045f64) - 1.0f64) < 1e-14f64);
+    assert!(math::f64_abs(math::f64_pow(2.0f64, 10.0f64) - 1024.0f64) < 1e-11f64);
+    assert!(math::f64_abs(math::f64_pow(1000.0f64, 0.876473f64) - 426.00922145169545f64) < 1e-9f64);
+    // cos & sin
+    assert!(math::f64_abs(math::f64_cos(0.0f64) - 1.0f64) < 1e-14f64);
+    assert!(math::f64_abs(math::f64_cos(math::PI) + 1.0f64) < 1e-14f64);
+    assert!(math::f64_abs(math::f64_cos(math::HALF_PI)) < 1e-14f64);
+    assert!(math::f64_abs(math::f64_sin(math::HALF_PI) - 1.0f64) < 1e-14f64);
+    // round ties even
+    assert!(math::f64_round_ties_even(2.5f64) == 2.0f64);
+    assert!(math::f64_round_ties_even(3.5f64) == 4.0f64);
+    // fmt_f64
+    let s = math::fmt_f64(-3.14159f64, 4usize);
+    assert!(s.as_str() == "-3.1416");
+    let z = math::fmt_f64(0.005f64, 3usize);
+    assert!(z.as_str() == "0.005");
+}

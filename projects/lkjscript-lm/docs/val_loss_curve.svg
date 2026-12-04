@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="420" viewBox="0 0 760 420">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="380.0" y="28" text-anchor="middle" font-family="sans-serif" font-size="16" font-weight="bold" fill="#111">lkjlm (312K nGPT in lkjscript): Held-out Balanced Validation Loss</text>
+<line x1="72" y1="358.0" x2="730" y2="358.0" stroke="#e5e7eb" stroke-width="1"/>
+<text x="62" y="362.0" text-anchor="end" font-family="monospace" font-size="11" fill="#444">1.26</text>
+<line x1="72" y1="296.4" x2="730" y2="296.4" stroke="#e5e7eb" stroke-width="1"/>
+<text x="62" y="300.4" text-anchor="end" font-family="monospace" font-size="11" fill="#444">2.10</text>
+<line x1="72" y1="234.8" x2="730" y2="234.8" stroke="#e5e7eb" stroke-width="1"/>
+<text x="62" y="238.8" text-anchor="end" font-family="monospace" font-size="11" fill="#444">2.94</text>
+<line x1="72" y1="173.2" x2="730" y2="173.2" stroke="#e5e7eb" stroke-width="1"/>
+<text x="62" y="177.2" text-anchor="end" font-family="monospace" font-size="11" fill="#444">3.77</text>
+<line x1="72" y1="111.6" x2="730" y2="111.6" stroke="#e5e7eb" stroke-width="1"/>
+<text x="62" y="115.6" text-anchor="end" font-family="monospace" font-size="11" fill="#444">4.61</text>
+<line x1="72" y1="50.0" x2="730" y2="50.0" stroke="#e5e7eb" stroke-width="1"/>
+<text x="62" y="54.0" text-anchor="end" font-family="monospace" font-size="11" fill="#444">5.44</text>
+<line x1="72.0" y1="50" x2="72.0" y2="358" stroke="#f3f4f6" stroke-width="1"/>
+<text x="72.0" y="376" text-anchor="middle" font-family="monospace" font-size="11" fill="#444">0</text>
+<line x1="203.6" y1="50" x2="203.6" y2="358" stroke="#f3f4f6" stroke-width="1"/>
+<text x="203.6" y="376" text-anchor="middle" font-family="monospace" font-size="11" fill="#444">70</text>
+<line x1="335.2" y1="50" x2="335.2" y2="358" stroke="#f3f4f6" stroke-width="1"/>
+<text x="335.2" y="376" text-anchor="middle" font-family="monospace" font-size="11" fill="#444">140</text>
+<line x1="466.8" y1="50" x2="466.8" y2="358" stroke="#f3f4f6" stroke-width="1"/>
+<text x="466.8" y="376" text-anchor="middle" font-family="monospace" font-size="11" fill="#444">210</text>
+<line x1="598.4" y1="50" x2="598.4" y2="358" stroke="#f3f4f6" stroke-width="1"/>
+<text x="598.4" y="376" text-anchor="middle" font-family="monospace" font-size="11" fill="#444">280</text>
+<line x1="730.0" y1="50" x2="730.0" y2="358" stroke="#f3f4f6" stroke-width="1"/>
+<text x="730.0" y="376" text-anchor="middle" font-family="monospace" font-size="11" fill="#444">350</text>
+<line x1="72" y1="50" x2="72" y2="358" stroke="#333" stroke-width="1.5"/>
+<line x1="72" y1="358" x2="730" y2="358" stroke="#333" stroke-width="1.5"/>
+<text x="401.0" y="404" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#222">Training Step (batch=4, matched init seed=42)</text>
+<text x="18" y="204.0" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#222" transform="rotate(-90 18 204.0)">Validation Cross-Entropy (nats/token)</text>
+<polyline fill="none" stroke="#0f766e" stroke-width="2.5" points="72.0,65.4 166.0,329.6 260.0,332.1 354.0,337.6 448.0,343.4 542.0,345.0 636.0,349.9 730.0,347.4"/>
+<circle cx="72.0" cy="65.4" r="3.2" fill="#0f766e"/>
+<circle cx="166.0" cy="329.6" r="3.2" fill="#0f766e"/>
+<circle cx="260.0" cy="332.1" r="3.2" fill="#0f766e"/>
+<circle cx="354.0" cy="337.6" r="3.2" fill="#0f766e"/>
+<circle cx="448.0" cy="343.4" r="3.2" fill="#0f766e"/>
+<circle cx="542.0" cy="345.0" r="3.2" fill="#0f766e"/>
+<circle cx="636.0" cy="349.9" r="3.2" fill="#0f766e"/>
+<circle cx="730.0" cy="347.4" r="3.2" fill="#0f766e"/>
+<rect x="490" y="58" width="14" height="4" fill="#0f766e"/>
+<text x="510" y="64" font-family="sans-serif" font-size="12" fill="#111">e-means curated + Muon (final=1.408)</text>
+<polyline fill="none" stroke="#dc2626" stroke-width="2.5" points="72.0,65.4 166.0,326.2 260.0,329.5 354.0,320.0 448.0,327.7 542.0,327.9 636.0,333.5 730.0,331.7"/>
+<circle cx="72.0" cy="65.4" r="3.2" fill="#dc2626"/>
+<circle cx="166.0" cy="326.2" r="3.2" fill="#dc2626"/>
+<circle cx="260.0" cy="329.5" r="3.2" fill="#dc2626"/>
+<circle cx="354.0" cy="320.0" r="3.2" fill="#dc2626"/>
+<circle cx="448.0" cy="327.7" r="3.2" fill="#dc2626"/>
+<circle cx="542.0" cy="327.9" r="3.2" fill="#dc2626"/>
+<circle cx="636.0" cy="333.5" r="3.2" fill="#dc2626"/>
+<circle cx="730.0" cy="331.7" r="3.2" fill="#dc2626"/>
+<rect x="490" y="78" width="14" height="4" fill="#dc2626"/>
+<text x="510" y="84" font-family="sans-serif" font-size="12" fill="#111">Random control + Muon (final=1.621)</text>
+<polyline fill="none" stroke="#2563eb" stroke-width="2.5" points="72.0,65.4 166.0,327.9 260.0,331.2 354.0,329.7 448.0,332.8 542.0,332.0 636.0,332.1 730.0,332.7"/>
+<circle cx="72.0" cy="65.4" r="3.2" fill="#2563eb"/>
+<circle cx="166.0" cy="327.9" r="3.2" fill="#2563eb"/>
+<circle cx="260.0" cy="331.2" r="3.2" fill="#2563eb"/>
+<circle cx="354.0" cy="329.7" r="3.2" fill="#2563eb"/>
+<circle cx="448.0" cy="332.8" r="3.2" fill="#2563eb"/>
+<circle cx="542.0" cy="332.0" r="3.2" fill="#2563eb"/>
+<circle cx="636.0" cy="332.1" r="3.2" fill="#2563eb"/>
+<circle cx="730.0" cy="332.7" r="3.2" fill="#2563eb"/>
+<rect x="490" y="98" width="14" height="4" fill="#2563eb"/>
+<text x="510" y="104" font-family="sans-serif" font-size="12" fill="#111">e-means curated + AdamW (final=1.608)</text>
+</svg>

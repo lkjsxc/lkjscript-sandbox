@@ -1,0 +1,14 @@
+# Ignored local build, toolchain, cache, dataset, checkpoint, worktree, and venv artifacts
+.toolchain/
+.cache/
+.venv/
+.work/
+target/
+artifacts/
+data/
+checkpoints/
+*.elf
+*.lkjir
+*.samples.*
+__pycache__/
+*.pyc

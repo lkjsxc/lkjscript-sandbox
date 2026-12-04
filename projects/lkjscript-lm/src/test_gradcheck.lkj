@@ -1,0 +1,290 @@
+//! Finite-difference gradient check for every parameter tensor of our pure-lkjscript nGPT model
+//! plus Muon Newton-Schulz orthogonality test and checkpoint round-trip test.
+
+mod math;
+mod tokenizer;
+mod model;
+
+fn rel_err(a: f64, b: f64) -> f64 {
+    math::f64_abs(a - b) / (1.0f64 + math::f64_abs(a) + math::f64_abs(b))
+}
+
+fn check_vec_grad(
+    m: &mut model::ModelParams,
+    tokens: &[usize],
+    targets: &[usize],
+    analytic: &[f64],
+    kind: usize,
+    layer_idx: usize,
+    max_check: usize,
+) -> f64 {
+    let eps: f64 = 1e-5f64;
+    let n = if analytic.len() < max_check { analytic.len() } else { max_check };
+    let mut worst: f64 = 0.0f64;
+    let mut i: usize = 0usize;
+    while i < n {
+        let orig = read_param(m, kind, layer_idx, i);
+        write_param(m, kind, layer_idx, i, orig + eps);
+        let (lp, _) = model::forward(m, tokens, targets);
+        write_param(m, kind, layer_idx, i, orig - eps);
+        let (lm, _) = model::forward(m, tokens, targets);
+        write_param(m, kind, layer_idx, i, orig);
+        let fd = (lp - lm) / (2.0f64 * eps);
+        let err = rel_err(analytic[i], fd);
+        if err > worst { worst = err; }
+        i += 1usize;
+    }
+    worst
+}
+
+fn read_param(m: &model::ModelParams, kind: usize, l: usize, idx: usize) -> f64 {
+    match kind {
+        0usize => m.w_tok[idx],
+        1usize => m.w_out[idx],
+        2usize => m.layers[l].wq[idx],
+        3usize => m.layers[l].wk[idx],
+        4usize => m.layers[l].wv[idx],
+        5usize => m.layers[l].wo[idx],
+        6usize => m.layers[l].s_qk[idx],
+        7usize => m.layers[l].alpha_attn[idx],
+        8usize => m.layers[l].wu[idx],
+        9usize => m.layers[l].wv_mlp[idx],
+        10usize => m.layers[l].wd[idx],
+        _ => m.layers[l].alpha_mlp[idx],
+    }
+}
+
+fn write_param(m: &mut model::ModelParams, kind: usize, l: usize, idx: usize, v: f64) {
+    match kind {
+        0usize => { m.w_tok[idx] = v; }
+        1usize => { m.w_out[idx] = v; }
+        2usize => { m.layers[l].wq[idx] = v; }
+        3usize => { m.layers[l].wk[idx] = v; }
+        4usize => { m.layers[l].wv[idx] = v; }
+        5usize => { m.layers[l].wo[idx] = v; }
+        6usize => { m.layers[l].s_qk[idx] = v; }
+        7usize => { m.layers[l].alpha_attn[idx] = v; }
+        8usize => { m.layers[l].wu[idx] = v; }
+        9usize => { m.layers[l].wv_mlp[idx] = v; }
+        10usize => { m.layers[l].wd[idx] = v; }
+        _ => { m.layers[l].alpha_mlp[idx] = v; }
+    }
+}
+
+#[test]
+fn test_ngpt_gradcheck_and_muon() {
+    let cfg = model::ModelConfig {
+        vocab_size: 12usize,
+        d_model: 8usize,
+        n_layers: 2usize,
+        n_heads: 2usize,
+        d_ff: 12usize,
+        max_seq_len: 8usize,
+    };
+    let mut m = model::init_model(cfg, 777u64);
+    let tokens: Vec<usize> = vec![1usize, 5usize, 3usize, 9usize, 2usize];
+    let targets: Vec<usize> = vec![5usize, 3usize, 9usize, 2usize, 4usize];
+
+    let (loss0, cache) = model::forward(&m, &tokens, &targets);
+    let mut grads = model::zero_grads(&m.cfg);
+    model::backward_accum(&m, &cache, &targets, 1.0f64, &mut grads);
+
+    // Check scalar s_z
+    let eps: f64 = 1e-5f64;
+    let orig_sz = m.s_z;
+    m.s_z = orig_sz + eps;
+    let (lp, _) = model::forward(&m, &tokens, &targets);
+    m.s_z = orig_sz - eps;
+    let (lm, _) = model::forward(&m, &tokens, &targets);
+    m.s_z = orig_sz;
+    let err_sz = rel_err(grads.s_z, (lp - lm) / (2.0f64 * eps));
+    assert!(err_sz < 1e-6f64, "s_z gradcheck failed");
+
+    // Check every tensor across embeddings, head, and both layers!
+    assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.w_tok, 0usize, 0usize, 48usize) < 1e-6f64);
+    assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.w_out, 1usize, 0usize, 48usize) < 1e-6f64);
+
+    let mut l: usize = 0usize;
+    while l < 2usize {
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].wq, 2usize, l, 32usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].wk, 3usize, l, 32usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].wv, 4usize, l, 32usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].wo, 5usize, l, 32usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].s_qk, 6usize, l, 2usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].alpha_attn, 7usize, l, 8usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].wu, 8usize, l, 32usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].wv_mlp, 9usize, l, 32usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].wd, 10usize, l, 32usize) < 1e-6f64);
+        assert!(check_vec_grad(&mut m, &tokens, &targets, &grads.layers[l].alpha_mlp, 11usize, l, 8usize) < 1e-6f64);
+        l += 1usize;
+    }
+
+    // Verify 20 Muon steps drive loss down dramatically on a single sequence
+    let mut opt = model::init_opt_state(&m.cfg);
+    let mut step: usize = 0usize;
+    let mut last_loss = loss0;
+    while step < 20usize {
+        let (ls, c) = model::forward(&m, &tokens, &targets);
+        last_loss = ls;
+        let mut g = model::zero_grads(&m.cfg);
+        model::backward_accum(&m, &c, &targets, 1.0f64, &mut g);
+        model::optimizer_step(&mut m, &g, &mut opt, 0.05f64, 0.02f64, true);
+        step += 1usize;
+    }
+    let (loss_final, _) = model::forward(&m, &tokens, &targets);
+    assert!(loss_final < loss0 * 0.25f64, "Muon training failed to reduce loss");
+
+    // Verify checkpoint serialization round-trip preserves exact loss
+    let ckpt = model::serialize_model(&m);
+    let m2 = model::deserialize_model(&ckpt);
+    let (loss_rt, _) = model::forward(&m2, &tokens, &targets);
+    assert!(math::f64_abs(loss_rt - loss_final) < 1e-4f64, "checkpoint round-trip mismatch");
+}
+
+#[test]
+fn test_rope_properties() {
+    // 1. Exact norm preservation: ||RoPE(x)|| == ||x|| to < 1e-12
+    let t_len: usize = 5usize;
+    let nh: usize = 2usize;
+    let dh: usize = 8usize; // must be even
+    let (cos_tbl, sin_tbl) = model::build_rope_tables(t_len, dh);
+    
+    // Create a random input vector
+    let mut rng = math::Rng::new(42u64);
+    let total = t_len * nh * dh;
+    let mut x: Vec<f64> = vec![0.0f64; total];
+    let mut i: usize = 0usize;
+    while i < total {
+        x[i] = rng.next_normal();
+        i += 1usize;
+    }
+    
+    let x_rot = model::apply_rope_vec(&x, t_len, nh, dh, &cos_tbl, &sin_tbl);
+    
+    // Check norm preservation for each position and head
+    let mut t: usize = 0usize;
+    while t < t_len {
+        let mut hd: usize = 0usize;
+        while hd < nh {
+            let base = (t * nh + hd) * dh;
+            let mut norm_orig: f64 = 0.0f64;
+            let mut norm_rot: f64 = 0.0f64;
+            let mut j: usize = 0usize;
+            while j < dh {
+                norm_orig += x[base + j] * x[base + j];
+                norm_rot += x_rot[base + j] * x_rot[base + j];
+                j += 1usize;
+            }
+            let err = math::f64_abs(norm_orig - norm_rot);
+            assert!(err < 1e-12f64, "norm preservation failed: {}", err);
+            hd += 1usize;
+        }
+        t += 1usize;
+    }
+    
+    // 2. Exact inverse: RoPE_inv(RoPE(x)) == x to < 1e-12
+    let x_inv = model::apply_rope_inv_vec(&x_rot, t_len, nh, dh, &cos_tbl, &sin_tbl);
+    let mut i: usize = 0usize;
+    while i < total {
+        let err = math::f64_abs(x[i] - x_inv[i]);
+        assert!(err < 1e-12f64, "inverse failed at {}: {}", i, err);
+        i += 1usize;
+    }
+    
+    // 3. Exact relative-position invariance: 
+    // dot(RoPE(q, t + delta), RoPE(k, s + delta)) == dot(RoPE(q, t), RoPE(k, s)) to < 1e-12
+    // Test with single head for simplicity
+    let nh1: usize = 1usize;
+    let (cos_tbl1, sin_tbl1) = model::build_rope_tables(t_len, dh);
+    
+    // Create random q and k vectors for position 0
+    let mut q: Vec<f64> = vec![0.0f64; dh];
+    let mut k: Vec<f64> = vec![0.0f64; dh];
+    i = 0usize;
+    while i < dh {
+        q[i] = rng.next_normal();
+        k[i] = rng.next_normal();
+        i += 1usize;
+    }
+    
+    // Test various (t, s, delta) combinations
+    let mut delta: usize = 1usize;
+    while delta < 3usize {
+        let mut t_pos: usize = 0usize;
+        while t_pos + delta < t_len {
+            let mut s_pos: usize = 0usize;
+            while s_pos + delta < t_len {
+                // Build single-position vectors
+                let mut q_single: Vec<f64> = vec![0.0f64; t_len * nh1 * dh];
+                let mut k_single: Vec<f64> = vec![0.0f64; t_len * nh1 * dh];
+                let q_base = t_pos * nh1 * dh;
+                let k_base = s_pos * nh1 * dh;
+                i = 0usize;
+                while i < dh {
+                    q_single[q_base + i] = q[i];
+                    k_single[k_base + i] = k[i];
+                    i += 1usize;
+                }
+                
+                let q_rot1 = model::apply_rope_vec(&q_single, t_len, nh1, dh, &cos_tbl1, &sin_tbl1);
+                let k_rot1 = model::apply_rope_vec(&k_single, t_len, nh1, dh, &cos_tbl1, &sin_tbl1);
+                
+                let mut dot1: f64 = 0.0f64;
+                i = 0usize;
+                while i < dh {
+                    dot1 += q_rot1[q_base + i] * k_rot1[k_base + i];
+                    i += 1usize;
+                }
+                
+                // Now with delta
+                let mut q_single2: Vec<f64> = vec![0.0f64; t_len * nh1 * dh];
+                let mut k_single2: Vec<f64> = vec![0.0f64; t_len * nh1 * dh];
+                let q_base2 = (t_pos + delta) * nh1 * dh;
+                let k_base2 = (s_pos + delta) * nh1 * dh;
+                i = 0usize;
+                while i < dh {
+                    q_single2[q_base2 + i] = q[i];
+                    k_single2[k_base2 + i] = k[i];
+                    i += 1usize;
+                }
+                
+                let q_rot2 = model::apply_rope_vec(&q_single2, t_len, nh1, dh, &cos_tbl1, &sin_tbl1);
+                let k_rot2 = model::apply_rope_vec(&k_single2, t_len, nh1, dh, &cos_tbl1, &sin_tbl1);
+                
+                let mut dot2: f64 = 0.0f64;
+                i = 0usize;
+                while i < dh {
+                    dot2 += q_rot2[q_base2 + i] * k_rot2[k_base2 + i];
+                    i += 1usize;
+                }
+                
+                let err = math::f64_abs(dot1 - dot2);
+                assert!(err < 1e-12f64, "relative position invariance failed for t={}, s={}, delta={}: {}", t_pos, s_pos, delta, err);
+                
+                s_pos += 1usize;
+            }
+            t_pos += 1usize;
+        }
+        delta += 1usize;
+    }
+    
+    // 4. Model positional sensitivity: swapping two tokens changes the loss
+    let cfg = model::ModelConfig {
+        vocab_size: 12usize,
+        d_model: 8usize,
+        n_layers: 2usize,
+        n_heads: 2usize,
+        d_ff: 12usize,
+        max_seq_len: 8usize,
+    };
+    let m = model::init_model(cfg, 999u64);
+    let tokens1: Vec<usize> = vec![1usize, 5usize, 3usize, 9usize, 2usize];
+    let tokens2: Vec<usize> = vec![5usize, 1usize, 3usize, 9usize, 2usize]; // swapped first two
+    let targets: Vec<usize> = vec![5usize, 3usize, 9usize, 2usize, 4usize];
+    
+    let (loss1, _) = model::forward(&m, &tokens1, &targets);
+    let (loss2, _) = model::forward(&m, &tokens2, &targets);
+    
+    let diff = math::f64_abs(loss1 - loss2);
+    assert!(diff > 1e-4f64, "positional sensitivity failed: loss difference = {}", diff);
+}

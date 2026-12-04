@@ -1,0 +1,1172 @@
+//! Pure-lkjscript implementation of e-means (Bessa et al., arXiv:2611.09501v2)
+//! and reference Lloyd k-means.
+//!
+//! Faithful to faiss.contrib.e_means.NumpyEmeans:
+//! - Fitted throughput/quality batch scaling laws & step scaling law
+//! - Cosine-annealed EMA step with 0.1 floor (Eq. 5)
+//! - Initial virtual mass N_j = 2^-16
+//! - Cost-based dead-cluster revival via Fritzke removal cost & Oja axis splits
+//! - Optional mass-based revival & spherical (cosine) clustering
+//! - Closing-pass handover, twin reassignment, and unweighted closing means
+
+use crate::math;
+
+pub const ALPHA_MIN_FACTOR: f64 = 0.1f64;
+pub const CHECK_UNUSED_EVERY: usize = 5usize;
+pub const INIT_USAGE: f32 = 0.0000152587890625f32; // 2^-16 exact in f32
+pub const UNUSED_THRESHOLD_DEFAULT: f64 = 0.1f64;
+pub const REMOVAL_THRESHOLD: f64 = 0.3f64;
+pub const SPLIT_GAIN: f64 = 0.6366197723675814f64; // 2 / pi
+pub const AUTO_QUALITY_MAX_D: usize = 16usize;
+
+/// Batch law mode: 0 = auto, 1 = throughput, 2 = quality.
+pub const BATCH_LAW_AUTO: u8 = 0u8;
+pub const BATCH_LAW_THROUGHPUT: u8 = 1u8;
+pub const BATCH_LAW_QUALITY: u8 = 2u8;
+
+/// Revival mode: 0 = cost-based (faiss main), 1 = mass-based + Oja axis, 2 = disabled, 3 = mass-based + split_epsilon=1e-4 (faiss 1.16.0).
+pub const REVIVAL_COST: u8 = 0u8;
+pub const REVIVAL_MASS: u8 = 1u8;
+pub const REVIVAL_NONE: u8 = 2u8;
+pub const REVIVAL_MASS_EPS: u8 = 3u8;
+pub const SPLIT_EPSILON: f32 = 0.0001f32;
+
+pub struct EmeansConfig {
+    pub d: usize,
+    pub k: usize,
+    pub nepochs: f64,
+    pub batch_size: usize,      // 0 = auto from scaling law
+    pub alpha0: f64,            // <= 0.0 = auto from step law
+    pub batch_law: u8,
+    pub revival_mode: u8,
+    pub unused_threshold: f64,  // used when revival_mode == REVIVAL_MASS
+    pub spherical: bool,
+    pub closing_handover: bool,
+    pub seed: u64,
+}
+
+pub struct EmeansRecipe {
+    pub batch_size: usize,
+    pub alpha0: f64,
+    pub epoch_rows: Vec<usize>,
+    pub epoch_steps: Vec<usize>,
+    pub total_steps: usize,
+}
+
+pub struct EmeansResult {
+    pub centroids: Vec<f32>,    // k * d
+    pub labels: Vec<i64>,       // n (last-pass labels)
+    pub objectives: Vec<f64>,   // per-epoch moving objectives
+    pub n_splits: usize,
+    pub recipe: EmeansRecipe,
+}
+
+pub fn round_power_of_two(value: f64) -> usize {
+    if value <= 1.0f64 {
+        return 1usize;
+    }
+    let exp = math::f64_floor(math::f64_log2(value)) as usize;
+    let low = 1usize << exp;
+    let high = low * 2usize;
+    if value / (low as f64) < (high as f64) / value {
+        low
+    } else {
+        high
+    }
+}
+
+pub fn step_law(n: usize, k: usize, nepochs: f64, batch_size: usize) -> f64 {
+    let alpha0 = 0.8244f64
+        * math::f64_pow(k as f64, -0.4617f64)
+        * math::f64_pow(batch_size as f64, 0.9003f64)
+        * math::f64_pow(n as f64, -0.4498f64)
+        * math::f64_pow(nepochs, -0.1057f64);
+    math::f64_clamp(alpha0, 1e-4f64, 1.0f64)
+}
+
+pub fn resolve_recipe(cfg: &EmeansConfig, n: usize) -> EmeansRecipe {
+    let law = if cfg.batch_law == BATCH_LAW_AUTO {
+        if cfg.d <= AUTO_QUALITY_MAX_D { BATCH_LAW_QUALITY } else { BATCH_LAW_THROUGHPUT }
+    } else {
+        cfg.batch_law
+    };
+    let batch_size = if cfg.batch_size == 0usize {
+        let coeff = if law == BATCH_LAW_THROUGHPUT { 0.035134f64 } else { 0.00439175f64 };
+        let raw = coeff
+            * math::f64_pow(cfg.k as f64, 0.134749f64)
+            * math::f64_pow(n as f64, 0.876473f64)
+            * math::f64_pow(cfg.nepochs, 0.813344f64);
+        let mut b = round_power_of_two(raw);
+        let cap = if law == BATCH_LAW_THROUGHPUT {
+            round_power_of_two((n as f64) / 2.0f64)
+        } else {
+            n / 2usize
+        };
+        if b > cap { b = cap; }
+        if b > n { b = n; }
+        if b < 1usize { b = 1usize; }
+        b
+    } else {
+        if cfg.batch_size > n { n } else { cfg.batch_size }
+    };
+    let alpha0 = if cfg.alpha0 <= 0.0f64 {
+        step_law(n, cfg.k, cfg.nepochs, batch_size)
+    } else {
+        cfg.alpha0
+    };
+    let whole = math::f64_floor(cfg.nepochs) as usize;
+    let rem_f = math::f64_round_ties_even((cfg.nepochs - (whole as f64)) * (n as f64));
+    let rem = if rem_f <= 0.0f64 { 0usize } else { rem_f as usize };
+    let mut epoch_rows: Vec<usize> = Vec::new();
+    if whole == 0usize {
+        epoch_rows.push(rem);
+    } else {
+        let mut e: usize = 0usize;
+        while e + 1usize < whole {
+            epoch_rows.push(n);
+            e += 1usize;
+        }
+        if rem > 0usize {
+            epoch_rows.push(rem);
+        }
+        epoch_rows.push(n);
+    }
+    let mut epoch_steps: Vec<usize> = Vec::new();
+    let mut total_steps: usize = 0usize;
+    let mut i: usize = 0usize;
+    while i < epoch_rows.len() {
+        let rows = epoch_rows[i];
+        let steps = if rows == 0usize { 0usize } else { (rows + batch_size - 1usize) / batch_size };
+        epoch_steps.push(steps);
+        total_steps += steps;
+        i += 1usize;
+    }
+    EmeansRecipe { batch_size, alpha0, epoch_rows, epoch_steps, total_steps }
+}
+
+pub fn scheduled_alpha(alpha0: f64, step: usize, total_steps: usize) -> f64 {
+    let denom = if total_steps > 1usize { total_steps } else { 1usize };
+    let s = if step < total_steps { step } else { total_steps };
+    let frac = (s as f64) / (denom as f64);
+    let cosine = 0.5f64 * (1.0f64 + math::f64_cos(math::PI * frac));
+    alpha0 * (ALPHA_MIN_FACTOR + (1.0f64 - ALPHA_MIN_FACTOR) * cosine)
+}
+
+fn normalize_rows_f32(src: &[f32], dst: &mut Vec<f32>, rows: usize, d: usize) {
+    let mut r: usize = 0usize;
+    while r < rows {
+        let off = r * d;
+        let mut max_abs: f32 = 0.0f32;
+        let mut j: usize = 0usize;
+        while j < d {
+            let a = src[off + j].abs();
+            if a > max_abs { max_abs = a; }
+            j += 1usize;
+        }
+        if max_abs > 0.0f32 {
+            let mut sum2: f32 = 0.0f32;
+            j = 0usize;
+            while j < d {
+                let w = src[off + j] / max_abs;
+                dst[off + j] = w;
+                sum2 += w * w;
+                j += 1usize;
+            }
+            let norm = sum2.sqrt();
+            if norm > 0.0f32 {
+                j = 0usize;
+                while j < d {
+                    dst[off + j] = dst[off + j] / norm;
+                    j += 1usize;
+                }
+            }
+        } else {
+            j = 0usize;
+            while j < d {
+                dst[off + j] = 0.0f32;
+                j += 1usize;
+            }
+        }
+        r += 1usize;
+    }
+}
+
+/// Assign a single vector x[x_off..x_off+d] against k centroids, returning (d1, a1, d2, a2).
+/// Ties strictly break to the lower centroid index.
+fn assign_one(
+    x: &[f32],
+    x_off: usize,
+    centroids: &[f32],
+    k: usize,
+    d: usize,
+    spherical: bool,
+    need_second: bool,
+) -> (f32, usize, f32, usize) {
+    let mut best_d: f32 = f32::from_bits(0x7f80_0000u32); // +inf
+    let mut best_i: usize = 0usize;
+    let mut sec_d: f32 = f32::from_bits(0x7f80_0000u32);
+    let mut sec_i: usize = 0usize;
+
+    let mut c: usize = 0usize;
+    while c < k {
+        let c_off = c * d;
+        let dist: f32 = if spherical {
+            let mut dot: f32 = 0.0f32;
+            let mut j: usize = 0usize;
+            while j < d {
+                dot += x[x_off + j] * centroids[c_off + j];
+                j += 1usize;
+            }
+            -2.0f32 * dot
+        } else {
+            let mut acc: f32 = 0.0f32;
+            let mut j: usize = 0usize;
+            while j < d {
+                let diff = x[x_off + j] - centroids[c_off + j];
+                acc += diff * diff;
+                j += 1usize;
+            }
+            acc
+        };
+        if dist < best_d {
+            sec_d = best_d;
+            sec_i = best_i;
+            best_d = dist;
+            best_i = c;
+        } else if need_second && (dist < sec_d || (c == 1usize && best_i == 0usize && dist == best_d)) {
+            if dist < sec_d {
+                sec_d = dist;
+                sec_i = c;
+            }
+        }
+        c += 1usize;
+    }
+    // Handle exact tie with best_d for second-nearest if no other cluster beat +inf or if another tied best_d
+    if need_second && k > 1usize {
+        let mut s_d: f32 = f32::from_bits(0x7f80_0000u32);
+        let mut s_i: usize = 0usize;
+        let mut found = false;
+        let mut c2: usize = 0usize;
+        while c2 < k {
+            if c2 != best_i {
+                let c_off = c2 * d;
+                let dist: f32 = if spherical {
+                    let mut dot: f32 = 0.0f32;
+                    let mut j: usize = 0usize;
+                    while j < d {
+                        dot += x[x_off + j] * centroids[c_off + j];
+                        j += 1usize;
+                    }
+                    -2.0f32 * dot
+                } else {
+                    let mut acc: f32 = 0.0f32;
+                    let mut j: usize = 0usize;
+                    while j < d {
+                        let diff = x[x_off + j] - centroids[c_off + j];
+                        acc += diff * diff;
+                        j += 1usize;
+                    }
+                    acc
+                };
+                if !found || dist < s_d {
+                    s_d = dist;
+                    s_i = c2;
+                    found = true;
+                }
+            }
+            c2 += 1usize;
+        }
+        sec_d = s_d;
+        sec_i = s_i;
+    }
+    (best_d, best_i, sec_d, sec_i)
+}
+
+/// Exact insertion sort of indices by key ascending (stable).
+fn stable_sort_asc_f64(indices: &mut Vec<usize>, keys: &[f64]) {
+    let n = indices.len();
+    let mut i: usize = 1usize;
+    while i < n {
+        let idx = indices[i];
+        let key = keys[idx];
+        let mut j = i;
+        while j > 0usize && keys[indices[j - 1usize]] > key {
+            indices[j] = indices[j - 1usize];
+            j -= 1usize;
+        }
+        indices[j] = idx;
+        i += 1usize;
+    }
+}
+
+/// Exact insertion sort of indices by f32 key descending (stable).
+fn stable_sort_desc_f32(indices: &mut Vec<usize>, keys: &[f32]) {
+    let n = indices.len();
+    let mut i: usize = 1usize;
+    while i < n {
+        let idx = indices[i];
+        let key = keys[idx];
+        let mut j = i;
+        while j > 0usize && keys[indices[j - 1usize]] < key {
+            indices[j] = indices[j - 1usize];
+            j -= 1usize;
+        }
+        indices[j] = idx;
+        i += 1usize;
+    }
+}
+
+fn median_f64(vals: &[f64]) -> f64 {
+    let n = vals.len();
+    if n == 0usize { return 0.0f64; }
+    let mut sorted: Vec<f64> = Vec::new();
+    let mut i: usize = 0usize;
+    while i < n {
+        sorted.push(vals[i]);
+        i += 1usize;
+    }
+    // Insertion sort (k is small to moderate)
+    i = 1usize;
+    while i < n {
+        let v = sorted[i];
+        let mut j = i;
+        while j > 0usize && sorted[j - 1usize] > v {
+            sorted[j] = sorted[j - 1usize];
+            j -= 1usize;
+        }
+        sorted[j] = v;
+        i += 1usize;
+    }
+    if (n & 1usize) == 1usize {
+        sorted[n / 2usize]
+    } else {
+        0.5f64 * (sorted[n / 2usize - 1usize] + sorted[n / 2usize])
+    }
+}
+
+struct SplitEvent {
+    target: usize,
+    source: usize,
+    born: usize,
+}
+
+/// Run e-means with caller-supplied initial centroids, optional initial axes, and
+/// optional explicit per-epoch permutations (for exact parity verification with faiss).
+/// Pass empty `init_centroids`, `init_axes`, or `explicit_perms` to use internal SplitMix64 RNG.
+pub fn train_emeans(
+    cfg: &EmeansConfig,
+    x: &[f32],
+    n: usize,
+    init_centroids_in: &[f32],
+    init_axes_in: &[f32],
+    explicit_perms: &[Vec<usize>],
+    split_uniforms: &[f64],
+) -> EmeansResult {
+    let d = cfg.d;
+    let k = cfg.k;
+    let recipe = resolve_recipe(cfg, n);
+    let mut rng = math::Rng::new(cfg.seed);
+
+    // 1. Initial centroids
+    let mut centroids: Vec<f32> = vec![0.0f32; k * d];
+    if init_centroids_in.len() == k * d {
+        let mut i: usize = 0usize;
+        while i < k * d {
+            centroids[i] = init_centroids_in[i];
+            i += 1usize;
+        }
+    } else {
+        let mut perm: Vec<usize> = Vec::new();
+        let mut i: usize = 0usize;
+        while i < n {
+            perm.push(i);
+            i += 1usize;
+        }
+        if n > k {
+            rng.shuffle_usize(&mut perm);
+        }
+        let mut c: usize = 0usize;
+        while c < k {
+            let src_row = perm[c];
+            let mut j: usize = 0usize;
+            while j < d {
+                centroids[c * d + j] = x[src_row * d + j];
+                j += 1usize;
+            }
+            c += 1usize;
+        }
+    }
+    if cfg.spherical {
+        let tmp = centroids.clone();
+        normalize_rows_f32(&tmp, &mut centroids, k, d);
+    }
+
+    let mut readout: Vec<f32> = centroids.clone();
+    let mut usage: Vec<f32> = vec![INIT_USAGE; k];
+
+    // Effective revival mode
+    let effective_revival = if k <= 1usize {
+        REVIVAL_NONE
+    } else if (cfg.revival_mode == REVIVAL_MASS || cfg.revival_mode == REVIVAL_MASS_EPS) && cfg.unused_threshold <= 0.0f64 {
+        REVIVAL_NONE
+    } else {
+        cfg.revival_mode
+    };
+    let keeps_removal = effective_revival == REVIVAL_COST || effective_revival == REVIVAL_MASS;
+    let mut split_u_cursor: usize = 0usize;
+
+    let mut removal_stats: Vec<f32> = if keeps_removal { vec![0.0f32; k * (d + 1usize)] } else { Vec::new() };
+    let mut batch_removal: Vec<f32> = if keeps_removal { vec![0.0f32; k * (d + 1usize)] } else { Vec::new() };
+    let mut axis_scale: f64 = 1.0f64;
+    let mut axes: Vec<f32> = if keeps_removal { vec![0.0f32; k * d] } else { Vec::new() };
+
+    if keeps_removal {
+        if init_axes_in.len() == k * d {
+            let mut i: usize = 0usize;
+            while i < k * d {
+                axes[i] = init_axes_in[i];
+                i += 1usize;
+            }
+        } else {
+            let mut raw_axes: Vec<f32> = vec![0.0f32; k * d];
+            let mut i: usize = 0usize;
+            while i < k * d {
+                raw_axes[i] = rng.next_normal() as f32;
+                i += 1usize;
+            }
+            normalize_rows_f32(&raw_axes, &mut axes, k, d);
+        }
+    }
+
+    let mut labels: Vec<i64> = vec![-1i64; n];
+    let use_handover = cfg.closing_handover && effective_revival == REVIVAL_COST;
+    let mut second_labels: Vec<i64> = if use_handover { vec![-1i64; n] } else { Vec::new() };
+    let mut moved_at: Vec<i64> = vec![-1i64; k];
+    let mut split_events: Vec<SplitEvent> = Vec::new();
+    let mut handover_done: usize = 0usize;
+
+    let mut pass_sums: Vec<f32> = vec![0.0f32; k * d];
+    let mut pass_counts: Vec<f64> = vec![0.0f64; k];
+    let mut batch_sums: Vec<f32> = vec![0.0f32; k * d];
+    let mut batch_counts: Vec<f32> = vec![0.0f32; k];
+    let mut objectives: Vec<f64> = Vec::new();
+    let mut last_order: Vec<usize> = Vec::new();
+    let mut last_rows: usize = 0usize;
+
+    let mut step: usize = 0usize;
+    let mut n_splits: usize = 0usize;
+    let num_epochs = recipe.epoch_rows.len();
+
+    let mut epoch: usize = 0usize;
+    while epoch < num_epochs {
+        let rows = recipe.epoch_rows[epoch];
+        let is_last = epoch + 1usize == num_epochs;
+
+        // Reset epoch accumulators
+        let mut c_i: usize = 0usize;
+        while c_i < k {
+            pass_counts[c_i] = 0.0f64;
+            c_i += 1usize;
+        }
+        if is_last {
+            let mut z: usize = 0usize;
+            while z < k * d {
+                pass_sums[z] = 0.0f32;
+                z += 1usize;
+            }
+            if use_handover {
+                let mut m_i: usize = 0usize;
+                while m_i < k {
+                    moved_at[m_i] = -1i64;
+                    m_i += 1usize;
+                }
+                split_events.clear();
+                handover_done = 0usize;
+            }
+        }
+        let mut epoch_obj: f64 = 0.0f64;
+
+        // Build epoch permutation
+        let mut order: Vec<usize> = Vec::new();
+        if epoch < explicit_perms.len() && explicit_perms[epoch].len() >= rows {
+            let mut p_i: usize = 0usize;
+            while p_i < explicit_perms[epoch].len() {
+                order.push(explicit_perms[epoch][p_i]);
+                p_i += 1usize;
+            }
+        } else {
+            let mut p_i: usize = 0usize;
+            while p_i < n {
+                order.push(p_i);
+                p_i += 1usize;
+            }
+            rng.shuffle_usize(&mut order);
+        }
+
+        let mut begin: usize = 0usize;
+        while begin < rows {
+            let end = if begin + recipe.batch_size < rows { begin + recipe.batch_size } else { rows };
+            let b_len = end - begin;
+
+            // Update readout if spherical
+            if cfg.spherical {
+                normalize_rows_f32(&centroids, &mut readout, k, d);
+            } else {
+                let mut cp: usize = 0usize;
+                while cp < k * d {
+                    readout[cp] = centroids[cp];
+                    cp += 1usize;
+                }
+            }
+
+            // Zero batch buffers
+            let mut z1: usize = 0usize;
+            while z1 < k * d {
+                batch_sums[z1] = 0.0f32;
+                z1 += 1usize;
+            }
+            let mut z2: usize = 0usize;
+            while z2 < k {
+                batch_counts[z2] = 0.0f32;
+                z2 += 1usize;
+            }
+            if keeps_removal {
+                let mut z3: usize = 0usize;
+                while z3 < k * (d + 1usize) {
+                    batch_removal[z3] = 0.0f32;
+                    z3 += 1usize;
+                }
+            }
+
+            let need_second = effective_revival == REVIVAL_COST;
+            let mut batch_obj: f64 = 0.0f64;
+            if cfg.spherical {
+                batch_obj += 2.0f64 * (b_len as f64);
+            }
+
+            // Assign each point in batch and accumulate stats
+            let mut idx_pos = begin;
+            while idx_pos < end {
+                let row_id = order[idx_pos];
+                let x_off = row_id * d;
+                let (d1, a1, d2, a2) = assign_one(
+                    x, x_off, &readout, k, d, cfg.spherical, need_second,
+                );
+                batch_obj += d1 as f64;
+                batch_counts[a1] = batch_counts[a1] + 1.0f32;
+                let s_off = a1 * d;
+                let mut j: usize = 0usize;
+                while j < d {
+                    batch_sums[s_off + j] = batch_sums[s_off + j] + x[x_off + j];
+                    j += 1usize;
+                }
+                if is_last {
+                    labels[row_id] = a1 as i64;
+                    if use_handover {
+                        second_labels[row_id] = a2 as i64;
+                    }
+                }
+                if keeps_removal {
+                    let r_off = a1 * (d + 1usize);
+                    let mut p: f32 = 0.0f32;
+                    let mut jj: usize = 0usize;
+                    while jj < d {
+                        let y_j = x[x_off + jj] - readout[s_off + jj];
+                        p += y_j * axes[s_off + jj];
+                        jj += 1usize;
+                    }
+                    jj = 0usize;
+                    while jj < d {
+                        let y_j = x[x_off + jj] - readout[s_off + jj];
+                        batch_removal[r_off + jj] = batch_removal[r_off + jj] + p * y_j;
+                        jj += 1usize;
+                    }
+                    if need_second {
+                        let margin = d2 - d1;
+                        if math::f64_is_finite(margin as f64) {
+                            batch_removal[r_off + d] = batch_removal[r_off + d] + margin;
+                        }
+                    }
+                }
+                idx_pos += 1usize;
+            }
+
+            if is_last && use_handover {
+                handover_done += b_len;
+            }
+
+            // EMA update (Algorithm 1, line 8)
+            let alpha = scheduled_alpha(recipe.alpha0, step, recipe.total_steps);
+            let decay = 1.0f64 - alpha;
+            let replace_usage = alpha == 1.0f64;
+            epoch_obj += batch_obj;
+
+            // Update removal stats and Oja axes
+            if keeps_removal {
+                let mut c_r: usize = 0usize;
+                while c_r < k {
+                    let r_idx = c_r * (d + 1usize) + d;
+                    removal_stats[r_idx] = (decay * (removal_stats[r_idx] as f64)
+                        + alpha * (batch_removal[r_idx] as f64)) as f32;
+                    c_r += 1usize;
+                }
+                let mut scale = axis_scale * decay;
+                if !(scale > 2.3283064365386963e-10f64) { // 2^-32
+                    let mut c_s: usize = 0usize;
+                    while c_s < k {
+                        let base_s = c_s * (d + 1usize);
+                        let mut jj: usize = 0usize;
+                        while jj < d {
+                            removal_stats[base_s + jj] = ((removal_stats[base_s + jj] as f64) * scale) as f32;
+                            jj += 1usize;
+                        }
+                        c_s += 1usize;
+                    }
+                    scale = 1.0f64;
+                }
+                axis_scale = scale;
+                let w_axis = (alpha / scale) as f32;
+                let mut c_u: usize = 0usize;
+                while c_u < k {
+                    if batch_counts[c_u] > 0.0f32 {
+                        let r_base = c_u * (d + 1usize);
+                        let mut norm2: f64 = 0.0f64;
+                        let mut jj: usize = 0usize;
+                        while jj < d {
+                            let nv = removal_stats[r_base + jj] + w_axis * batch_removal[r_base + jj];
+                            removal_stats[r_base + jj] = nv;
+                            let nvd = nv as f64;
+                            norm2 += nvd * nvd;
+                            jj += 1usize;
+                        }
+                        let norm = math::f64_sqrt(norm2);
+                        if norm > 0.0f64 {
+                            let a_base = c_u * d;
+                            jj = 0usize;
+                            while jj < d {
+                                axes[a_base + jj] = ((removal_stats[r_base + jj] as f64) / norm) as f32;
+                                jj += 1usize;
+                            }
+                        }
+                    }
+                    c_u += 1usize;
+                }
+            }
+
+            // Update epoch pass_counts & pass_sums
+            let mut c_p: usize = 0usize;
+            while c_p < k {
+                pass_counts[c_p] = pass_counts[c_p] + (batch_counts[c_p] as f64);
+                if is_last && batch_counts[c_p] > 0.0f32 {
+                    let base = c_p * d;
+                    let mut jj: usize = 0usize;
+                    while jj < d {
+                        pass_sums[base + jj] = pass_sums[base + jj] + batch_sums[base + jj];
+                        jj += 1usize;
+                    }
+                }
+                c_p += 1usize;
+            }
+
+            // Apply EMA to usage and centroids
+            let alpha_f32 = alpha as f32;
+            let decay_f32 = decay as f32;
+            let mut c_e: usize = 0usize;
+            while c_e < k {
+                if !replace_usage {
+                    usage[c_e] = usage[c_e] * decay_f32;
+                }
+                let cnt = batch_counts[c_e];
+                if cnt > 0.0f32 {
+                    let retained = if replace_usage { 0.0f32 } else { usage[c_e] };
+                    let mass = retained + alpha_f32 * cnt;
+                    let weight = (alpha_f32 * cnt) / mass;
+                    let base = c_e * d;
+                    let mut jj: usize = 0usize;
+                    while jj < d {
+                        let mean = batch_sums[base + jj] / cnt;
+                        if weight == 1.0f32 {
+                            centroids[base + jj] = mean;
+                        } else {
+                            let old_c = centroids[base + jj];
+                            centroids[base + jj] = old_c + weight * (mean - old_c);
+                        }
+                        jj += 1usize;
+                    }
+                    usage[c_e] = mass;
+                }
+                c_e += 1usize;
+            }
+
+            // Dead-cluster revival every CHECK_UNUSED_EVERY steps
+            if effective_revival != REVIVAL_NONE && (step + 1usize) % CHECK_UNUSED_EVERY == 0usize {
+                let mut donors_sel: Vec<usize> = Vec::new();
+                let mut targets_sel: Vec<usize> = Vec::new();
+
+                if effective_revival == REVIVAL_COST {
+                    let mut rem_vals: Vec<f64> = vec![0.0f64; k];
+                    let mut axis_norms_f32: Vec<f32> = vec![0.0f32; k];
+                    let mut is_cand: Vec<bool> = vec![false; k];
+                    let mut c_v: usize = 0usize;
+                    while c_v < k {
+                        let r_base = c_v * (d + 1usize);
+                        rem_vals[c_v] = removal_stats[r_base + d] as f64;
+                        let mut n2: f64 = 0.0f64;
+                        let mut jj: usize = 0usize;
+                        while jj < d {
+                            let v = removal_stats[r_base + jj] as f64;
+                            n2 += v * v;
+                            jj += 1usize;
+                        }
+                        axis_norms_f32[c_v] = (axis_scale * math::f64_sqrt(n2)) as f32;
+                        c_v += 1usize;
+                    }
+                    let med = median_f64(&rem_vals);
+                    let mut cands: Vec<usize> = Vec::new();
+                    c_v = 0usize;
+                    while c_v < k {
+                        if rem_vals[c_v] <= 0.0f64 || rem_vals[c_v] < REMOVAL_THRESHOLD * med {
+                            cands.push(c_v);
+                            is_cand[c_v] = true;
+                        }
+                        c_v += 1usize;
+                    }
+                    if cands.len() > 0usize {
+                        stable_sort_asc_f64(&mut cands, &rem_vals);
+                        let mut donors: Vec<usize> = Vec::new();
+                        c_v = 0usize;
+                        while c_v < k {
+                            if !is_cand[c_v] && (usage[c_v] as f64) > 0.0f64 {
+                                donors.push(c_v);
+                            }
+                            c_v += 1usize;
+                        }
+                        stable_sort_desc_f32(&mut donors, &axis_norms_f32);
+                        let pair_cap = if cands.len() < donors.len() { cands.len() } else { donors.len() };
+                        let mut p_idx: usize = 0usize;
+                        while p_idx < pair_cap {
+                            let dn = donors[p_idx];
+                            let tg = cands[p_idx];
+                            let gain = SPLIT_GAIN * (axis_norms_f32[dn] as f64);
+                            if rem_vals[tg] <= 0.0f64 || gain > rem_vals[tg] {
+                                donors_sel.push(dn);
+                                targets_sel.push(tg);
+                            } else {
+                                break;
+                            }
+                            p_idx += 1usize;
+                        }
+                    }
+                } else {
+                    // Mass-based revival
+                    let mut total_u: f32 = 0.0f32;
+                    let mut c_m: usize = 0usize;
+                    while c_m < k {
+                        total_u += usage[c_m];
+                        c_m += 1usize;
+                    }
+                    let thresh = (total_u * (cfg.unused_threshold as f32)) / (k as f32);
+                    let mut unused: Vec<usize> = Vec::new();
+                    let mut donors: Vec<usize> = Vec::new();
+                    c_m = 0usize;
+                    while c_m < k {
+                        if usage[c_m] < thresh {
+                            unused.push(c_m);
+                        } else if usage[c_m] > 0.0f32 {
+                            donors.push(c_m);
+                        }
+                        c_m += 1usize;
+                    }
+                    let nsplit = if unused.len() < donors.len() { unused.len() } else { donors.len() };
+                    if nsplit > 0usize {
+                        let mut u_draw: Vec<f64> = vec![0.0f64; k];
+                        let mut ui: usize = 0usize;
+                        while ui < k {
+                            let mut uv = if split_u_cursor < split_uniforms.len() {
+                                let v = split_uniforms[split_u_cursor];
+                                split_u_cursor += 1usize;
+                                v
+                            } else {
+                                rng.next_f64()
+                            };
+                            if uv < 2.2250738585072014e-308f64 { uv = 2.2250738585072014e-308f64; }
+                            u_draw[ui] = uv;
+                            ui += 1usize;
+                        }
+                        let mut keys: Vec<f64> = vec![-1e300f64; k];
+                        let mut di: usize = 0usize;
+                        while di < donors.len() {
+                            let dn = donors[di];
+                            keys[dn] = math::f64_ln(usage[dn] as f64) - math::f64_ln(-math::f64_ln(u_draw[dn]));
+                            di += 1usize;
+                        }
+                        // Sort donors descending by Gumbel key
+                        let mut i_s: usize = 1usize;
+                        while i_s < donors.len() {
+                            let idx = donors[i_s];
+                            let kv = keys[idx];
+                            let mut j_s = i_s;
+                            while j_s > 0usize && keys[donors[j_s - 1usize]] < kv {
+                                donors[j_s] = donors[j_s - 1usize];
+                                j_s -= 1usize;
+                            }
+                            donors[j_s] = idx;
+                            i_s += 1usize;
+                        }
+                        let mut p_idx: usize = 0usize;
+                        while p_idx < nsplit {
+                            donors_sel.push(donors[p_idx]);
+                            targets_sel.push(unused[p_idx]);
+                            p_idx += 1usize;
+                        }
+                    }
+                }
+
+                // Apply selected splits
+                let n_applied = donors_sel.len();
+                let mut sp: usize = 0usize;
+                while sp < n_applied {
+                    let dn = donors_sel[sp];
+                    let tg = targets_sel[sp];
+                    let dn_base = dn * d;
+                    let tg_base = tg * d;
+                    let dn_r = dn * (d + 1usize);
+                    let tg_r = tg * (d + 1usize);
+
+                    let mut spread: f64 = 0.0f64;
+                    if keeps_removal {
+                        let mut n2: f64 = 0.0f64;
+                        let mut jj: usize = 0usize;
+                        while jj < d {
+                            let v = removal_stats[dn_r + jj] as f64;
+                            n2 += v * v;
+                            jj += 1usize;
+                        }
+                        let norm = axis_scale * math::f64_sqrt(n2);
+                        let mass = usage[dn] as f64;
+                        if norm > 0.0f64 && mass > 0.0f64 && math::f64_is_finite(norm) && math::f64_is_finite(mass) {
+                            spread = math::f64_sqrt(2.0f64 * (norm / mass) / math::PI);
+                        }
+                    }
+
+                    let mut identical = true;
+                    let mut jj: usize = 0usize;
+                    while jj < d {
+                        let (dc, cc) = if effective_revival == REVIVAL_MASS_EPS {
+                            let sign: f32 = if (jj & 1usize) == 1usize { -1.0f32 } else { 1.0f32 };
+                            let off_f32: f32 = SPLIT_EPSILON * sign;
+                            let cv = centroids[dn_base + jj];
+                            (cv * (1.0f32 - off_f32), cv * (1.0f32 + off_f32))
+                        } else {
+                            let c_val = centroids[dn_base + jj] as f64;
+                            let off = if keeps_removal { spread * (axes[dn_base + jj] as f64) } else { 0.0f64 };
+                            ((c_val - off) as f32, (c_val + off) as f32)
+                        };
+                        centroids[dn_base + jj] = dc;
+                        centroids[tg_base + jj] = cc;
+                        if dc != cc {
+                            identical = false;
+                        }
+                        jj += 1usize;
+                    }
+                    if identical && d > 0usize {
+                        let v0 = centroids[tg_base];
+                        let n_up = math::f32_nextafter_pos_inf(v0);
+                        if math::f64_is_finite(n_up as f64) {
+                            centroids[tg_base] = n_up;
+                        } else {
+                            centroids[tg_base] = math::f32_nextafter_neg_inf(v0);
+                        }
+                    }
+
+                    let half_u = usage[dn] / 2.0f32;
+                    usage[dn] = half_u;
+                    usage[tg] = half_u;
+                    if keeps_removal {
+                        let mut jr: usize = 0usize;
+                        while jr < d + 1usize {
+                            let hv = removal_stats[dn_r + jr] / 2.0f32;
+                            removal_stats[dn_r + jr] = hv;
+                            removal_stats[tg_r + jr] = hv;
+                            jr += 1usize;
+                        }
+                        let mut ja: usize = 0usize;
+                        while ja < d {
+                            axes[tg_base + ja] = axes[dn_base + ja];
+                            ja += 1usize;
+                        }
+                    }
+
+                    if is_last && effective_revival == REVIVAL_COST && !use_handover {
+                        pass_counts[dn] = 0.0f64;
+                        pass_counts[tg] = 0.0f64;
+                        let mut jz: usize = 0usize;
+                        while jz < d {
+                            pass_sums[dn_base + jz] = 0.0f32;
+                            pass_sums[tg_base + jz] = 0.0f32;
+                            jz += 1usize;
+                        }
+                    }
+                    if is_last && use_handover {
+                        moved_at[tg] = handover_done as i64;
+                        split_events.push(SplitEvent { target: tg, source: dn, born: handover_done });
+                    }
+                    sp += 1usize;
+                }
+                n_splits += n_applied;
+            }
+
+            step += 1usize;
+            begin = end;
+        }
+
+        objectives.push(epoch_obj);
+        if is_last {
+            last_order = order;
+            last_rows = rows;
+        }
+        epoch += 1usize;
+    }
+
+    // Closing-pass handover and twin reassignment (exact match to NumpyEmeans._handover_finish)
+    if use_handover && split_events.len() > 0usize {
+        if cfg.spherical {
+            normalize_rows_f32(&centroids, &mut readout, k, d);
+        } else {
+            let mut cp: usize = 0usize;
+            while cp < k * d {
+                readout[cp] = centroids[cp];
+                cp += 1usize;
+            }
+        }
+        let mut stale_flag: Vec<bool> = vec![false; n];
+        let mut rebuild: Vec<bool> = vec![false; k];
+        let mut rank: usize = 0usize;
+        while rank < last_rows {
+            let row_id = last_order[rank];
+            let lbl = labels[row_id] as usize;
+            if moved_at[lbl] > (rank as i64) {
+                stale_flag[row_id] = true;
+                let s2 = second_labels[row_id];
+                if s2 >= 0i64 && moved_at[s2 as usize] <= (rank as i64) {
+                    labels[row_id] = s2;
+                    rebuild[s2 as usize] = true;
+                } else {
+                    let (_, best_i, _, _) = assign_one(x, row_id * d, &readout, k, d, cfg.spherical, false);
+                    labels[row_id] = best_i as i64;
+                    rebuild[best_i] = true;
+                }
+            }
+            rank += 1usize;
+        }
+        // Mark donors and targets for rebuild
+        let mut ev_i: usize = 0usize;
+        while ev_i < split_events.len() {
+            rebuild[split_events[ev_i].source] = true;
+            rebuild[split_events[ev_i].target] = true;
+            ev_i += 1usize;
+        }
+        // Twin reassignment: for non-stale rows whose donor later split, pick nearer of (own, child)
+        rank = 0usize;
+        while rank < last_rows {
+            let row_id = last_order[rank];
+            if !stale_flag[row_id] {
+                let own = labels[row_id] as usize;
+                // Find earliest split event for `own` with born > rank
+                let mut found_ev = false;
+                let mut best_born: usize = 0usize;
+                let mut child: usize = 0usize;
+                let mut ei: usize = 0usize;
+                while ei < split_events.len() {
+                    let ev_src = split_events[ei].source;
+                    let ev_born = split_events[ei].born;
+                    if ev_src == own && ev_born > rank {
+                        if !found_ev || ev_born < best_born {
+                            found_ev = true;
+                            best_born = ev_born;
+                            child = split_events[ei].target;
+                        }
+                    }
+                    ei += 1usize;
+                }
+                if found_ev && moved_at[child] == (best_born as i64) {
+                    let x_off = row_id * d;
+                    let own_off = own * d;
+                    let ch_off = child * d;
+                    let mut near_own: f64 = 0.0f64;
+                    let mut near_ch: f64 = 0.0f64;
+                    let mut jj: usize = 0usize;
+                    while jj < d {
+                        let d_o = (x[x_off + jj] - readout[own_off + jj]) as f64;
+                        let d_c = (x[x_off + jj] - readout[ch_off + jj]) as f64;
+                        near_own += d_o * d_o;
+                        near_ch += d_c * d_c;
+                        jj += 1usize;
+                    }
+                    if near_ch < near_own || (near_ch == near_own && child < own) {
+                        labels[row_id] = child as i64;
+                    }
+                }
+            }
+            rank += 1usize;
+        }
+        // Rebuild closing sums/counts for affected centroids
+        let mut c_rb: usize = 0usize;
+        while c_rb < k {
+            if rebuild[c_rb] {
+                pass_counts[c_rb] = 0.0f64;
+                let base = c_rb * d;
+                let mut jj: usize = 0usize;
+                while jj < d {
+                    pass_sums[base + jj] = 0.0f32;
+                    jj += 1usize;
+                }
+            }
+            c_rb += 1usize;
+        }
+        rank = 0usize;
+        while rank < last_rows {
+            let row_id = last_order[rank];
+            let lbl = labels[row_id] as usize;
+            if rebuild[lbl] {
+                pass_counts[lbl] = pass_counts[lbl] + 1.0f64;
+                let base = lbl * d;
+                let x_off = row_id * d;
+                let mut jj: usize = 0usize;
+                while jj < d {
+                    pass_sums[base + jj] = pass_sums[base + jj] + x[x_off + jj];
+                    jj += 1usize;
+                }
+            }
+            rank += 1usize;
+        }
+    }
+
+    // Finalize: unweighted closing means for nonempty clusters
+    let mut final_c: Vec<f32> = centroids.clone();
+    let mut c_f: usize = 0usize;
+    while c_f < k {
+        if pass_counts[c_f] > 0.0f64 {
+            let cnt_f32 = pass_counts[c_f] as f32;
+            let base = c_f * d;
+            let mut jj: usize = 0usize;
+            while jj < d {
+                final_c[base + jj] = pass_sums[base + jj] / cnt_f32;
+                jj += 1usize;
+            }
+        }
+        c_f += 1usize;
+    }
+    if cfg.spherical {
+        let tmp = final_c.clone();
+        normalize_rows_f32(&tmp, &mut final_c, k, d);
+    }
+
+    EmeansResult { centroids: final_c, labels, objectives, n_splits, recipe }
+}
+
+/// Evaluate exact Euclidean MSE or spherical distortion (2 - 2*dot) of centroids on x.
+pub fn evaluate_mse(x: &[f32], n: usize, centroids: &[f32], k: usize, d: usize, spherical: bool) -> (f64, Vec<usize>) {
+    let mut total: f64 = 0.0f64;
+    let mut labels: Vec<usize> = vec![0usize; n];
+    let mut i: usize = 0usize;
+    while i < n {
+        let (d1, a1, _, _) = assign_one(x, i * d, centroids, k, d, spherical, false);
+        labels[i] = a1;
+        if spherical {
+            total += 2.0f64 + (d1 as f64);
+        } else {
+            total += d1 as f64;
+        }
+        i += 1usize;
+    }
+    (total / (n as f64), labels)
+}
+
+/// Pure-lkjscript reference Lloyd k-means (full-batch) for head-to-head convergence comparison.
+pub fn train_lloyd(
+    x: &[f32],
+    n: usize,
+    d: usize,
+    k: usize,
+    epochs: usize,
+    spherical: bool,
+    init_centroids_in: &[f32],
+    seed: u64,
+) -> (Vec<f32>, Vec<f64>) {
+    let mut rng = math::Rng::new(seed);
+    let mut centroids: Vec<f32> = vec![0.0f32; k * d];
+    if init_centroids_in.len() == k * d {
+        let mut i: usize = 0usize;
+        while i < k * d {
+            centroids[i] = init_centroids_in[i];
+            i += 1usize;
+        }
+    } else {
+        let mut perm: Vec<usize> = Vec::new();
+        let mut i: usize = 0usize;
+        while i < n { perm.push(i); i += 1usize; }
+        rng.shuffle_usize(&mut perm);
+        let mut c: usize = 0usize;
+        while c < k {
+            let mut j: usize = 0usize;
+            while j < d {
+                centroids[c * d + j] = x[perm[c] * d + j];
+                j += 1usize;
+            }
+            c += 1usize;
+        }
+    }
+    if spherical {
+        let tmp = centroids.clone();
+        normalize_rows_f32(&tmp, &mut centroids, k, d);
+    }
+
+    let mut sums: Vec<f64> = vec![0.0f64; k * d];
+    let mut counts: Vec<usize> = vec![0usize; k];
+    let mut epoch_mses: Vec<f64> = Vec::new();
+
+    let mut ep: usize = 0usize;
+    while ep < epochs {
+        let mut z: usize = 0usize;
+        while z < k * d { sums[z] = 0.0f64; z += 1usize; }
+        z = 0usize;
+        while z < k { counts[z] = 0usize; z += 1usize; }
+
+        let mut total_dist: f64 = 0.0f64;
+        let mut i: usize = 0usize;
+        while i < n {
+            let (d1, a1, _, _) = assign_one(x, i * d, &centroids, k, d, spherical, false);
+            total_dist += if spherical { 2.0f64 + (d1 as f64) } else { d1 as f64 };
+            counts[a1] = counts[a1] + 1usize;
+            let base = a1 * d;
+            let x_off = i * d;
+            let mut j: usize = 0usize;
+            while j < d {
+                sums[base + j] = sums[base + j] + (x[x_off + j] as f64);
+                j += 1usize;
+            }
+            i += 1usize;
+        }
+        epoch_mses.push(total_dist / (n as f64));
+        let mut c: usize = 0usize;
+        while c < k {
+            if counts[c] > 0usize {
+                let inv = 1.0f64 / (counts[c] as f64);
+                let base = c * d;
+                let mut j: usize = 0usize;
+                while j < d {
+                    centroids[base + j] = (sums[base + j] * inv) as f32;
+                    j += 1usize;
+                }
+            }
+            c += 1usize;
+        }
+        if spherical {
+            let tmp = centroids.clone();
+            normalize_rows_f32(&tmp, &mut centroids, k, d);
+        }
+        ep += 1usize;
+    }
+    (centroids, epoch_mses)
+}

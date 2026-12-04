@@ -1,0 +1,1406 @@
+//! Hyperspherical Residual Transformer (nGPT) + Muon (5-step Newton-Schulz) Optimizer
+//! implemented from scratch in pure lkjscript (f64 arithmetic).
+//!
+//! Architecture (bold complementary method paired with Spherical e-means):
+//! - All token embeddings, RoPE positional encodings, residual states, and weight rows live
+//!   on the unit hypersphere S^{d-1}.
+//! - Residual connections use geodesic spherical interpolation:
+//!     h_next = l2_norm(h + sigmoid(alpha_logit) * (h_block - h))
+//! - Causal QK-Normalized Cosine Attention with learnable per-head inverse-temperature s_qk.
+//! - Hyperspherical SwiGLU MLP: out = l2_norm(( (X W_u) * silu(X W_v) ) W_d).
+//! - Hyperspherical output head: logits = s_z * (H W_out^T).
+//! - 2D transformer weight matrices are optimized with Muon (Nesterov momentum +
+//!   5-step quintic Newton-Schulz orthogonalization + hypersphere row projection).
+//! - Embeddings and 1D/scalar parameters are optimized with AdamW (+ row projection).
+
+use crate::math;
+
+pub const NORM_EPS: f64 = 1e-8f64;
+
+/// Build RoPE cosine and sine tables for positions 0..t_len and head dimension dh.
+/// dh must be even. Returns (cos_table, sin_table) each of size t_len * (dh/2).
+pub fn build_rope_tables(t_len: usize, dh: usize) -> (Vec<f64>, Vec<f64>) {
+    assert!(dh % 2usize == 0usize, "d_head must be even for RoPE");
+    let half = dh / 2usize;
+    let mut rope_cos: Vec<f64> = vec![0.0f64; t_len * half];
+    let mut rope_sin: Vec<f64> = vec![0.0f64; t_len * half];
+    let mut i: usize = 0usize;
+    while i < half {
+        let inv_freq: f64 = 1.0f64 / math::f64_pow(10000.0f64, ((2usize * i) as f64) / (dh as f64));
+        let mut t: usize = 0usize;
+        while t < t_len {
+            let angle: f64 = (t as f64) * inv_freq;
+            let idx = t * half + i;
+            rope_cos[idx] = math::f64_cos(angle);
+            rope_sin[idx] = math::f64_sin(angle);
+            t += 1usize;
+        }
+        i += 1usize;
+    }
+    (rope_cos, rope_sin)
+}
+
+/// Apply RoPE rotation to input x of shape [T * nh * dh] (flattened).
+/// cos_tbl and sin_tbl are of shape [T * half] where half = dh/2.
+/// For each position t, head hd, and pair index i in 0..half:
+///   y[2*i]   = x[2*i]   * cos - x[2*i+1] * sin
+///   y[2*i+1] = x[2*i]   * sin + x[2*i+1] * cos
+pub fn apply_rope_vec(x: &[f64], t_len: usize, nh: usize, dh: usize, cos_tbl: &[f64], sin_tbl: &[f64]) -> Vec<f64> {
+    assert!(dh % 2usize == 0usize, "d_head must be even for RoPE");
+    let half = dh / 2usize;
+    let total = t_len * nh * dh;
+    let mut y: Vec<f64> = vec![0.0f64; total];
+    let mut t: usize = 0usize;
+    while t < t_len {
+        let mut hd: usize = 0usize;
+        while hd < nh {
+            let base = (t * nh + hd) * dh;
+            let mut i: usize = 0usize;
+            while i < half {
+                let ci = cos_tbl[t * half + i];
+                let si = sin_tbl[t * half + i];
+                let x0 = x[base + 2usize * i];
+                let x1 = x[base + 2usize * i + 1usize];
+                y[base + 2usize * i] = x0 * ci - x1 * si;
+                y[base + 2usize * i + 1usize] = x0 * si + x1 * ci;
+                i += 1usize;
+            }
+            hd += 1usize;
+        }
+        t += 1usize;
+    }
+    y
+}
+
+/// Apply inverse RoPE rotation (transpose = rotate by -angle).
+/// For each position t, head hd, and pair index i in 0..half:
+///   y[2*i]   = x[2*i]   * cos + x[2*i+1] * sin
+///   y[2*i+1] = -x[2*i]  * sin + x[2*i+1] * cos
+pub fn apply_rope_inv_vec(x: &[f64], t_len: usize, nh: usize, dh: usize, cos_tbl: &[f64], sin_tbl: &[f64]) -> Vec<f64> {
+    assert!(dh % 2usize == 0usize, "d_head must be even for RoPE");
+    let half = dh / 2usize;
+    let total = t_len * nh * dh;
+    let mut y: Vec<f64> = vec![0.0f64; total];
+    let mut t: usize = 0usize;
+    while t < t_len {
+        let mut hd: usize = 0usize;
+        while hd < nh {
+            let base = (t * nh + hd) * dh;
+            let mut i: usize = 0usize;
+            while i < half {
+                let ci = cos_tbl[t * half + i];
+                let si = sin_tbl[t * half + i];
+                let x0 = x[base + 2usize * i];
+                let x1 = x[base + 2usize * i + 1usize];
+                y[base + 2usize * i] = x0 * ci + x1 * si;
+                y[base + 2usize * i + 1usize] = -x0 * si + x1 * ci;
+                i += 1usize;
+            }
+            hd += 1usize;
+        }
+        t += 1usize;
+    }
+    y
+}
+
+pub struct ModelConfig {
+    pub vocab_size: usize,
+    pub d_model: usize,
+    pub n_layers: usize,
+    pub n_heads: usize,
+    pub d_ff: usize,
+    pub max_seq_len: usize,
+}
+
+impl ModelConfig {
+    pub fn d_head(&self) -> usize {
+        self.d_model / self.n_heads
+    }
+
+    pub fn param_count(&self) -> usize {
+        let d = self.d_model;
+        let ff = self.d_ff;
+        let per_layer = 4usize * d * d + 3usize * d * ff + self.n_heads + 2usize * d;
+        self.vocab_size * d + self.n_layers * per_layer + self.vocab_size * d + 1usize
+    }
+}
+
+pub struct LayerParams {
+    // Attention: all matrices stored row-major [out_dim x in_dim] so each output row is unit-norm
+    pub wq: Vec<f64>,           // d x d
+    pub wk: Vec<f64>,           // d x d
+    pub wv: Vec<f64>,           // d x d
+    pub wo: Vec<f64>,           // d x d
+    pub s_qk: Vec<f64>,         // n_heads
+    pub alpha_attn: Vec<f64>,   // d (logit space -> sigmoid)
+    // SwiGLU MLP
+    pub wu: Vec<f64>,           // d_ff x d
+    pub wv_mlp: Vec<f64>,       // d_ff x d
+    pub wd: Vec<f64>,           // d x d_ff
+    pub alpha_mlp: Vec<f64>,    // d (logit space -> sigmoid)
+}
+
+pub struct ModelParams {
+    pub cfg: ModelConfig,
+    pub w_tok: Vec<f64>,        // vocab_size x d
+    pub layers: Vec<LayerParams>,
+    pub w_out: Vec<f64>,        // vocab_size x d
+    pub s_z: f64,               // scalar logit temperature
+}
+
+pub struct LayerGrads {
+    pub wq: Vec<f64>,
+    pub wk: Vec<f64>,
+    pub wv: Vec<f64>,
+    pub wo: Vec<f64>,
+    pub s_qk: Vec<f64>,
+    pub alpha_attn: Vec<f64>,
+    pub wu: Vec<f64>,
+    pub wv_mlp: Vec<f64>,
+    pub wd: Vec<f64>,
+    pub alpha_mlp: Vec<f64>,
+}
+
+pub struct ModelGrads {
+    pub w_tok: Vec<f64>,
+    pub layers: Vec<LayerGrads>,
+    pub w_out: Vec<f64>,
+    pub s_z: f64,
+}
+
+pub struct LayerOptState {
+    // Muon momentum buffers (or Adam m/v when use_muon=false)
+    pub m_wq: Vec<f64>, pub v_wq: Vec<f64>,
+    pub m_wk: Vec<f64>, pub v_wk: Vec<f64>,
+    pub m_wv: Vec<f64>, pub v_wv: Vec<f64>,
+    pub m_wo: Vec<f64>, pub v_wo: Vec<f64>,
+    pub m_wu: Vec<f64>, pub v_wu: Vec<f64>,
+    pub m_wv_mlp: Vec<f64>, pub v_wv_mlp: Vec<f64>,
+    pub m_wd: Vec<f64>, pub v_wd: Vec<f64>,
+    // AdamW for 1D params
+    pub m_sqk: Vec<f64>, pub v_sqk: Vec<f64>,
+    pub m_aa: Vec<f64>, pub v_aa: Vec<f64>,
+    pub m_am: Vec<f64>, pub v_am: Vec<f64>,
+}
+
+pub struct OptState {
+    pub step: usize,
+    pub m_wtok: Vec<f64>, pub v_wtok: Vec<f64>,
+    pub m_wout: Vec<f64>, pub v_wout: Vec<f64>,
+    pub m_sz: f64, pub v_sz: f64,
+    pub layers: Vec<LayerOptState>,
+}
+
+pub struct LayerCache {
+    pub h_in: Vec<f64>,         // T x d
+    pub q_norm: Vec<f64>,       // T x d
+    pub r_q: Vec<f64>,          // T x n_heads
+    pub k_norm: Vec<f64>,       // T x d
+    pub r_k: Vec<f64>,          // T x n_heads
+    pub q_rot: Vec<f64>,        // T x d
+    pub k_rot: Vec<f64>,        // T x d
+    pub v_proj: Vec<f64>,       // T x d
+    pub attn_p: Vec<f64>,       // n_heads x T x T
+    pub attn_a: Vec<f64>,       // T x d
+    pub o_norm: Vec<f64>,       // T x d
+    pub r_o: Vec<f64>,          // T
+    pub h_mid: Vec<f64>,        // T x d
+    pub r_mid: Vec<f64>,        // T
+    pub mlp_u: Vec<f64>,        // T x d_ff
+    pub mlp_v: Vec<f64>,        // T x d_ff
+    pub mlp_act: Vec<f64>,      // T x d_ff
+    pub m_norm: Vec<f64>,       // T x d
+    pub r_m: Vec<f64>,          // T
+    pub h_out: Vec<f64>,        // T x d
+    pub r_out: Vec<f64>,        // T
+}
+
+pub struct ForwardCache {
+    pub seq_len: usize,
+    pub tokens: Vec<usize>,
+    pub h0: Vec<f64>,           // T x d
+    pub r0: Vec<f64>,           // T
+    pub rope_cos: Vec<f64>,     // T x (dh/2)
+    pub rope_sin: Vec<f64>,     // T x (dh/2)
+    pub layers: Vec<LayerCache>,
+    pub h_final: Vec<f64>,      // T x d
+    pub cos_logits: Vec<f64>,   // T x V
+    pub probs: Vec<f64>,        // T x V
+}
+
+fn normalize_matrix_rows(w: &mut Vec<f64>, rows: usize, cols: usize) {
+    let mut r: usize = 0usize;
+    while r < rows {
+        let off = r * cols;
+        let mut s: f64 = 0.0f64;
+        let mut c: usize = 0usize;
+        while c < cols {
+            let v = w[off + c];
+            s += v * v;
+            c += 1usize;
+        }
+        let inv = 1.0f64 / math::f64_sqrt(s + NORM_EPS);
+        c = 0usize;
+        while c < cols {
+            w[off + c] = w[off + c] * inv;
+            c += 1usize;
+        }
+        r += 1usize;
+    }
+}
+
+fn init_unit_matrix(rng: &mut math::Rng, rows: usize, cols: usize) -> Vec<f64> {
+    let mut w: Vec<f64> = vec![0.0f64; rows * cols];
+    let mut i: usize = 0usize;
+    while i < rows * cols {
+        w[i] = rng.next_normal();
+        i += 1usize;
+    }
+    normalize_matrix_rows(&mut w, rows, cols);
+    w
+}
+
+pub fn init_model(cfg: ModelConfig, seed: u64) -> ModelParams {
+    let mut rng = math::Rng::new(seed);
+    let d = cfg.d_model;
+    let ff = cfg.d_ff;
+    let nh = cfg.n_heads;
+
+    let w_tok = init_unit_matrix(&mut rng, cfg.vocab_size, d);
+    let w_out = init_unit_matrix(&mut rng, cfg.vocab_size, d);
+
+    let mut layers: Vec<LayerParams> = Vec::new();
+    let mut l: usize = 0usize;
+    while l < cfg.n_layers {
+        let wq = init_unit_matrix(&mut rng, d, d);
+        let wk = init_unit_matrix(&mut rng, d, d);
+        let wv = init_unit_matrix(&mut rng, d, d);
+        let wo = init_unit_matrix(&mut rng, d, d);
+        let s_qk = vec![6.0f64; nh];
+        // sigmoid(-1.7346) ~= 0.15 (smooth geodesic step size on hypersphere)
+        let alpha_attn = vec![-1.7346f64; d];
+        let wu = init_unit_matrix(&mut rng, ff, d);
+        let wv_mlp = init_unit_matrix(&mut rng, ff, d);
+        let wd = init_unit_matrix(&mut rng, d, ff);
+        let alpha_mlp = vec![-1.7346f64; d];
+        layers.push(LayerParams { wq, wk, wv, wo, s_qk, alpha_attn, wu, wv_mlp, wd, alpha_mlp });
+        l += 1usize;
+    }
+    ModelParams { cfg, w_tok, layers, w_out, s_z: 8.0f64 }
+}
+
+pub fn zero_grads(cfg: &ModelConfig) -> ModelGrads {
+    let d = cfg.d_model;
+    let ff = cfg.d_ff;
+    let nh = cfg.n_heads;
+    let mut layers: Vec<LayerGrads> = Vec::new();
+    let mut l: usize = 0usize;
+    while l < cfg.n_layers {
+        layers.push(LayerGrads {
+            wq: vec![0.0f64; d * d],
+            wk: vec![0.0f64; d * d],
+            wv: vec![0.0f64; d * d],
+            wo: vec![0.0f64; d * d],
+            s_qk: vec![0.0f64; nh],
+            alpha_attn: vec![0.0f64; d],
+            wu: vec![0.0f64; ff * d],
+            wv_mlp: vec![0.0f64; ff * d],
+            wd: vec![0.0f64; d * ff],
+            alpha_mlp: vec![0.0f64; d],
+        });
+        l += 1usize;
+    }
+    ModelGrads {
+        w_tok: vec![0.0f64; cfg.vocab_size * d],
+        layers,
+        w_out: vec![0.0f64; cfg.vocab_size * d],
+        s_z: 0.0f64,
+    }
+}
+
+pub fn init_opt_state(cfg: &ModelConfig) -> OptState {
+    let d = cfg.d_model;
+    let ff = cfg.d_ff;
+    let nh = cfg.n_heads;
+    let mut layers: Vec<LayerOptState> = Vec::new();
+    let mut l: usize = 0usize;
+    while l < cfg.n_layers {
+        layers.push(LayerOptState {
+            m_wq: vec![0.0f64; d * d], v_wq: vec![0.0f64; d * d],
+            m_wk: vec![0.0f64; d * d], v_wk: vec![0.0f64; d * d],
+            m_wv: vec![0.0f64; d * d], v_wv: vec![0.0f64; d * d],
+            m_wo: vec![0.0f64; d * d], v_wo: vec![0.0f64; d * d],
+            m_wu: vec![0.0f64; ff * d], v_wu: vec![0.0f64; ff * d],
+            m_wv_mlp: vec![0.0f64; ff * d], v_wv_mlp: vec![0.0f64; ff * d],
+            m_wd: vec![0.0f64; d * ff], v_wd: vec![0.0f64; d * ff],
+            m_sqk: vec![0.0f64; nh], v_sqk: vec![0.0f64; nh],
+            m_aa: vec![0.0f64; d], v_aa: vec![0.0f64; d],
+            m_am: vec![0.0f64; d], v_am: vec![0.0f64; d],
+        });
+        l += 1usize;
+    }
+    OptState {
+        step: 0usize,
+        m_wtok: vec![0.0f64; cfg.vocab_size * d], v_wtok: vec![0.0f64; cfg.vocab_size * d],
+        m_wout: vec![0.0f64; cfg.vocab_size * d], v_wout: vec![0.0f64; cfg.vocab_size * d],
+        m_sz: 0.0f64, v_sz: 0.0f64,
+        layers,
+    }
+}
+
+/// Y[t, o] = sum_k X[t, k] * W[o, k]  (X: T x in_d, W: out_d x in_d, Y: T x out_d)
+fn linear_fwd(x: &[f64], w: &[f64], t_len: usize, in_d: usize, out_d: usize) -> Vec<f64> {
+    let mut y: Vec<f64> = vec![0.0f64; t_len * out_d];
+    let mut t: usize = 0usize;
+    while t < t_len {
+        let x_off = t * in_d;
+        let y_off = t * out_d;
+        let mut o: usize = 0usize;
+        while o < out_d {
+            let w_off = o * in_d;
+            let mut acc: f64 = 0.0f64;
+            let mut k: usize = 0usize;
+            while k + 4usize <= in_d {
+                acc += x[x_off + k] * w[w_off + k]
+                    + x[x_off + k + 1usize] * w[w_off + k + 1usize]
+                    + x[x_off + k + 2usize] * w[w_off + k + 2usize]
+                    + x[x_off + k + 3usize] * w[w_off + k + 3usize];
+                k += 4usize;
+            }
+            while k < in_d {
+                acc += x[x_off + k] * w[w_off + k];
+                k += 1usize;
+            }
+            y[y_off + o] = acc;
+            o += 1usize;
+        }
+        t += 1usize;
+    }
+    y
+}
+
+/// Accumulate linear backward:
+/// gx[t, k] += sum_o gy[t, o] * w[o, k]
+/// gw[o, k] += sum_t gy[t, o] * x[t, k]
+fn linear_bwd_accum(
+    gy: &[f64],
+    x: &[f64],
+    w: &[f64],
+    gx: &mut Vec<f64>,
+    gw: &mut Vec<f64>,
+    t_len: usize,
+    in_d: usize,
+    out_d: usize,
+) {
+    let mut t: usize = 0usize;
+    while t < t_len {
+        let gy_off = t * out_d;
+        let x_off = t * in_d;
+        let mut o: usize = 0usize;
+        while o < out_d {
+            let g = gy[gy_off + o];
+            if g != 0.0f64 {
+                let w_off = o * in_d;
+                let mut k: usize = 0usize;
+                while k + 4usize <= in_d {
+                    let k0 = k;
+                    let k1 = k + 1usize;
+                    let k2 = k + 2usize;
+                    let k3 = k + 3usize;
+                    gx[x_off + k0] = gx[x_off + k0] + g * w[w_off + k0];
+                    gx[x_off + k1] = gx[x_off + k1] + g * w[w_off + k1];
+                    gx[x_off + k2] = gx[x_off + k2] + g * w[w_off + k2];
+                    gx[x_off + k3] = gx[x_off + k3] + g * w[w_off + k3];
+                    gw[w_off + k0] = gw[w_off + k0] + g * x[x_off + k0];
+                    gw[w_off + k1] = gw[w_off + k1] + g * x[x_off + k1];
+                    gw[w_off + k2] = gw[w_off + k2] + g * x[x_off + k2];
+                    gw[w_off + k3] = gw[w_off + k3] + g * x[x_off + k3];
+                    k += 4usize;
+                }
+                while k < in_d {
+                    gx[x_off + k] = gx[x_off + k] + g * w[w_off + k];
+                    gw[w_off + k] = gw[w_off + k] + g * x[x_off + k];
+                    k += 1usize;
+                }
+            }
+            o += 1usize;
+        }
+        t += 1usize;
+    }
+}
+
+/// Row-wise L2 norm forward: y[r] = x[r] / sqrt(||x[r]||^2 + NORM_EPS)
+fn l2_norm_rows_fwd(x: &[f64], rows: usize, dim: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut y: Vec<f64> = vec![0.0f64; rows * dim];
+    let mut r_vec: Vec<f64> = vec![0.0f64; rows];
+    let mut r: usize = 0usize;
+    while r < rows {
+        let off = r * dim;
+        let mut s: f64 = 0.0f64;
+        let mut j: usize = 0usize;
+        while j < dim {
+            let v = x[off + j];
+            s += v * v;
+            j += 1usize;
+        }
+        let rn = math::f64_sqrt(s + NORM_EPS);
+        r_vec[r] = rn;
+        let inv = 1.0f64 / rn;
+        j = 0usize;
+        while j < dim {
+            y[off + j] = x[off + j] * inv;
+            j += 1usize;
+        }
+        r += 1usize;
+    }
+    (y, r_vec)
+}
+
+/// Row-wise L2 norm backward: dx[r] = (gy[r] - (gy[r] . y[r]) * y[r]) / r[r]
+fn l2_norm_rows_bwd(gy: &[f64], y: &[f64], r_vec: &[f64], rows: usize, dim: usize) -> Vec<f64> {
+    let mut gx: Vec<f64> = vec![0.0f64; rows * dim];
+    let mut r: usize = 0usize;
+    while r < rows {
+        let off = r * dim;
+        let mut dot: f64 = 0.0f64;
+        let mut j: usize = 0usize;
+        while j < dim {
+            dot += gy[off + j] * y[off + j];
+            j += 1usize;
+        }
+        let inv = 1.0f64 / r_vec[r];
+        j = 0usize;
+        while j < dim {
+            gx[off + j] = (gy[off + j] - dot * y[off + j]) * inv;
+            j += 1usize;
+        }
+        r += 1usize;
+    }
+    gx
+}
+
+/// Forward pass computing sequence cross-entropy loss (averaged over `valid_count` targets where targets[t] < vocab_size).
+/// Pass `targets` with sentinel `usize::MAX` (or `>= vocab_size`) on masked positions (e.g. padding).
+pub fn forward(model: &ModelParams, tokens: &[usize], targets: &[usize]) -> (f64, ForwardCache) {
+    let t_len = tokens.len();
+    let d = model.cfg.d_model;
+    let nh = model.cfg.n_heads;
+    let dh = model.cfg.d_head();
+    let ff = model.cfg.d_ff;
+    let v_sz = model.cfg.vocab_size;
+
+    // Input embedding: h0 = l2_norm(w_tok[tok])
+    let mut h0_raw: Vec<f64> = vec![0.0f64; t_len * d];
+    let mut t: usize = 0usize;
+    while t < t_len {
+        let tok = tokens[t];
+        let tok_off = tok * d;
+        let pos_off = t * d;
+        let mut j: usize = 0usize;
+        while j < d {
+            h0_raw[pos_off + j] = model.w_tok[tok_off + j];
+            j += 1usize;
+        }
+        t += 1usize;
+    }
+    let (h0, r0) = l2_norm_rows_fwd(&h0_raw, t_len, d);
+    let mut h = h0.clone();
+
+    // Build RoPE tables once (same for all layers and heads)
+    let (rope_cos, rope_sin) = build_rope_tables(t_len, dh);
+
+    let mut layer_caches: Vec<LayerCache> = Vec::new();
+    let mut l_idx: usize = 0usize;
+    while l_idx < model.cfg.n_layers {
+        let lp = &model.layers[l_idx];
+        let h_in = h.clone();
+
+        // 1. Q, K, V projections
+        let q_raw = linear_fwd(&h_in, &lp.wq, t_len, d, d);
+        let k_raw = linear_fwd(&h_in, &lp.wk, t_len, d, d);
+        let v_proj = linear_fwd(&h_in, &lp.wv, t_len, d, d);
+
+        // Per-head QK L2-normalization
+        let mut q_norm: Vec<f64> = vec![0.0f64; t_len * d];
+        let mut k_norm: Vec<f64> = vec![0.0f64; t_len * d];
+        let mut r_q: Vec<f64> = vec![0.0f64; t_len * nh];
+        let mut r_k: Vec<f64> = vec![0.0f64; t_len * nh];
+        t = 0usize;
+        while t < t_len {
+            let mut hd: usize = 0usize;
+            while hd < nh {
+                let base = t * d + hd * dh;
+                let mut sq: f64 = 0.0f64;
+                let mut sk: f64 = 0.0f64;
+                let mut j: usize = 0usize;
+                while j < dh {
+                    let qv = q_raw[base + j];
+                    let kv = k_raw[base + j];
+                    sq += qv * qv;
+                    sk += kv * kv;
+                    j += 1usize;
+                }
+                let rq = math::f64_sqrt(sq + NORM_EPS);
+                let rk = math::f64_sqrt(sk + NORM_EPS);
+                r_q[t * nh + hd] = rq;
+                r_k[t * nh + hd] = rk;
+                let inv_q = 1.0f64 / rq;
+                let inv_k = 1.0f64 / rk;
+                j = 0usize;
+                while j < dh {
+                    q_norm[base + j] = q_raw[base + j] * inv_q;
+                    k_norm[base + j] = k_raw[base + j] * inv_k;
+                    j += 1usize;
+                }
+                hd += 1usize;
+            }
+            t += 1usize;
+        }
+
+        // Apply RoPE to normalized Q and K
+        let q_rot = apply_rope_vec(&q_norm, t_len, nh, dh, &rope_cos, &rope_sin);
+        let k_rot = apply_rope_vec(&k_norm, t_len, nh, dh, &rope_cos, &rope_sin);
+
+        // Causal cosine attention
+        let mut attn_p: Vec<f64> = vec![0.0f64; nh * t_len * t_len];
+        let mut attn_a: Vec<f64> = vec![0.0f64; t_len * d];
+        let mut hd: usize = 0usize;
+        while hd < nh {
+            let scale = lp.s_qk[hd];
+            let p_head_off = hd * t_len * t_len;
+            t = 0usize;
+            while t < t_len {
+                let q_off = t * d + hd * dh;
+                let p_row_off = p_head_off + t * t_len;
+                // Compute scores for s <= t
+                let mut max_s: f64 = -1e300f64;
+                let mut s_i: usize = 0usize;
+                while s_i <= t {
+                    let k_off = s_i * d + hd * dh;
+                    let mut dot: f64 = 0.0f64;
+                    let mut j: usize = 0usize;
+                    while j < dh {
+                        dot += q_rot[q_off + j] * k_rot[k_off + j];
+                        j += 1usize;
+                    }
+                    let sc = scale * dot;
+                    attn_p[p_row_off + s_i] = sc;
+                    if sc > max_s { max_s = sc; }
+                    s_i += 1usize;
+                }
+                // Softmax over 0..=t
+                let mut sum_e: f64 = 0.0f64;
+                s_i = 0usize;
+                while s_i <= t {
+                    let e = math::f64_exp(attn_p[p_row_off + s_i] - max_s);
+                    attn_p[p_row_off + s_i] = e;
+                    sum_e += e;
+                    s_i += 1usize;
+                }
+                let inv_e = 1.0f64 / sum_e;
+                s_i = 0usize;
+                while s_i <= t {
+                    let p_val = attn_p[p_row_off + s_i] * inv_e;
+                    attn_p[p_row_off + s_i] = p_val;
+                    let v_off = s_i * d + hd * dh;
+                    let a_off = t * d + hd * dh;
+                    let mut j: usize = 0usize;
+                    while j < dh {
+                        attn_a[a_off + j] = attn_a[a_off + j] + p_val * v_proj[v_off + j];
+                        j += 1usize;
+                    }
+                    s_i += 1usize;
+                }
+                t += 1usize;
+            }
+            hd += 1usize;
+        }
+
+        // Output projection + hypersphere norm
+        let o_raw = linear_fwd(&attn_a, &lp.wo, t_len, d, d);
+        let (o_norm, r_o) = l2_norm_rows_fwd(&o_raw, t_len, d);
+
+        // Geodesic residual 1: h_mid = l2_norm(h_in + sigmoid(alpha_attn) * (o_norm - h_in))
+        let mut h_mid_raw: Vec<f64> = vec![0.0f64; t_len * d];
+        let mut alpha_a_sig: Vec<f64> = vec![0.0f64; d];
+        let mut j: usize = 0usize;
+        while j < d {
+            alpha_a_sig[j] = math::f64_sigmoid(lp.alpha_attn[j]);
+            j += 1usize;
+        }
+        t = 0usize;
+        while t < t_len {
+            let off = t * d;
+            j = 0usize;
+            while j < d {
+                let hi = h_in[off + j];
+                h_mid_raw[off + j] = hi + alpha_a_sig[j] * (o_norm[off + j] - hi);
+                j += 1usize;
+            }
+            t += 1usize;
+        }
+        let (h_mid, r_mid) = l2_norm_rows_fwd(&h_mid_raw, t_len, d);
+
+        // 2. Hyperspherical SwiGLU MLP
+        let mlp_u = linear_fwd(&h_mid, &lp.wu, t_len, d, ff);
+        let mlp_v = linear_fwd(&h_mid, &lp.wv_mlp, t_len, d, ff);
+        let mut mlp_act: Vec<f64> = vec![0.0f64; t_len * ff];
+        let mut idx: usize = 0usize;
+        while idx < t_len * ff {
+            let vv = mlp_v[idx];
+            let sv = vv * math::f64_sigmoid(vv);
+            mlp_act[idx] = mlp_u[idx] * sv;
+            idx += 1usize;
+        }
+        let m_raw = linear_fwd(&mlp_act, &lp.wd, t_len, ff, d);
+        let (m_norm, r_m) = l2_norm_rows_fwd(&m_raw, t_len, d);
+
+        // Geodesic residual 2: h_out = l2_norm(h_mid + sigmoid(alpha_mlp) * (m_norm - h_mid))
+        let mut h_out_raw: Vec<f64> = vec![0.0f64; t_len * d];
+        let mut alpha_m_sig: Vec<f64> = vec![0.0f64; d];
+        j = 0usize;
+        while j < d {
+            alpha_m_sig[j] = math::f64_sigmoid(lp.alpha_mlp[j]);
+            j += 1usize;
+        }
+        t = 0usize;
+        while t < t_len {
+            let off = t * d;
+            j = 0usize;
+            while j < d {
+                let hm = h_mid[off + j];
+                h_out_raw[off + j] = hm + alpha_m_sig[j] * (m_norm[off + j] - hm);
+                j += 1usize;
+            }
+            t += 1usize;
+        }
+        let (h_out, r_out) = l2_norm_rows_fwd(&h_out_raw, t_len, d);
+        h = h_out.clone();
+
+        layer_caches.push(LayerCache {
+            h_in, q_norm, r_q, k_norm, r_k, q_rot, k_rot, v_proj, attn_p, attn_a,
+            o_norm, r_o, h_mid, r_mid, mlp_u, mlp_v, mlp_act, m_norm, r_m, h_out, r_out,
+        });
+        l_idx += 1usize;
+    }
+
+    // Output head: cos_logits = h_final @ w_out^T, logits = s_z * cos_logits
+    let cos_logits = linear_fwd(&h, &model.w_out, t_len, d, v_sz);
+    let mut probs: Vec<f64> = vec![0.0f64; t_len * v_sz];
+    let mut total_loss: f64 = 0.0f64;
+    let mut valid_count: usize = 0usize;
+
+    t = 0usize;
+    while t < t_len {
+        let off = t * v_sz;
+        let mut max_l: f64 = -1e300f64;
+        let mut v: usize = 0usize;
+        while v < v_sz {
+            let lg = model.s_z * cos_logits[off + v];
+            probs[off + v] = lg;
+            if lg > max_l { max_l = lg; }
+            v += 1usize;
+        }
+        let mut sum_e: f64 = 0.0f64;
+        v = 0usize;
+        while v < v_sz {
+            let e = math::f64_exp(probs[off + v] - max_l);
+            probs[off + v] = e;
+            sum_e += e;
+            v += 1usize;
+        }
+        let inv_e = 1.0f64 / sum_e;
+        v = 0usize;
+        while v < v_sz {
+            probs[off + v] = probs[off + v] * inv_e;
+            v += 1usize;
+        }
+        if t < targets.len() && targets[t] < v_sz {
+            let tgt = targets[t];
+            let log_p = model.s_z * cos_logits[off + tgt] - (max_l + math::f64_ln(sum_e));
+            total_loss -= log_p;
+            valid_count += 1usize;
+        }
+        t += 1usize;
+    }
+
+    let mean_loss = if valid_count > 0usize { total_loss / (valid_count as f64) } else { 0.0f64 };
+    let mut tok_copy: Vec<usize> = Vec::new();
+    let mut ti: usize = 0usize;
+    while ti < t_len { tok_copy.push(tokens[ti]); ti += 1usize; }
+
+    (
+        mean_loss,
+        ForwardCache {
+            seq_len: t_len,
+            tokens: tok_copy,
+            h0,
+            r0,
+            rope_cos,
+            rope_sin,
+            layers: layer_caches,
+            h_final: h,
+            cos_logits,
+            probs,
+        },
+    )
+}
+
+/// Backward pass accumulating exact gradients into `grads` (scaled by `loss_scale`).
+pub fn backward_accum(
+    model: &ModelParams,
+    cache: &ForwardCache,
+    targets: &[usize],
+    loss_scale: f64,
+    grads: &mut ModelGrads,
+) {
+    let t_len = cache.seq_len;
+    let d = model.cfg.d_model;
+    let nh = model.cfg.n_heads;
+    let dh = model.cfg.d_head();
+    let ff = model.cfg.d_ff;
+    let v_sz = model.cfg.vocab_size;
+
+    let mut valid_count: usize = 0usize;
+    let mut t: usize = 0usize;
+    while t < t_len && t < targets.len() {
+        if targets[t] < v_sz { valid_count += 1usize; }
+        t += 1usize;
+    }
+    if valid_count == 0usize {
+        return;
+    }
+    let inv_b = loss_scale / (valid_count as f64);
+
+    // Output head backward
+    let mut g_cos: Vec<f64> = vec![0.0f64; t_len * v_sz];
+    let mut g_sz_acc: f64 = 0.0f64;
+    t = 0usize;
+    while t < t_len {
+        if t < targets.len() && targets[t] < v_sz {
+            let tgt = targets[t];
+            let off = t * v_sz;
+            let mut v: usize = 0usize;
+            while v < v_sz {
+                let mut g_lg = cache.probs[off + v];
+                if v == tgt { g_lg -= 1.0f64; }
+                g_lg *= inv_b;
+                g_sz_acc += g_lg * cache.cos_logits[off + v];
+                g_cos[off + v] = model.s_z * g_lg;
+                v += 1usize;
+            }
+        }
+        t += 1usize;
+    }
+    grads.s_z = grads.s_z + g_sz_acc;
+
+    let mut g_h: Vec<f64> = vec![0.0f64; t_len * d];
+    linear_bwd_accum(&g_cos, &cache.h_final, &model.w_out, &mut g_h, &mut grads.w_out, t_len, d, v_sz);
+
+    // Layers backward (reverse order)
+    let mut l_rev: usize = model.cfg.n_layers;
+    while l_rev > 0usize {
+        l_rev -= 1usize;
+        let lp = &model.layers[l_rev];
+        let lc = &cache.layers[l_rev];
+        let lg = &mut grads.layers[l_rev];
+
+        // 1. Geodesic residual 2 backward
+        let g_out_raw = l2_norm_rows_bwd(&g_h, &lc.h_out, &lc.r_out, t_len, d);
+        let mut g_h_mid: Vec<f64> = vec![0.0f64; t_len * d];
+        let mut g_m_norm: Vec<f64> = vec![0.0f64; t_len * d];
+        let mut alpha_m_sig: Vec<f64> = vec![0.0f64; d];
+        let mut j: usize = 0usize;
+        while j < d {
+            alpha_m_sig[j] = math::f64_sigmoid(lp.alpha_mlp[j]);
+            j += 1usize;
+        }
+        t = 0usize;
+        while t < t_len {
+            let off = t * d;
+            j = 0usize;
+            while j < d {
+                let gr = g_out_raw[off + j];
+                let a = alpha_m_sig[j];
+                g_h_mid[off + j] = (1.0f64 - a) * gr;
+                g_m_norm[off + j] = a * gr;
+                let da_sig = gr * (lc.m_norm[off + j] - lc.h_mid[off + j]);
+                lg.alpha_mlp[j] = lg.alpha_mlp[j] + da_sig * a * (1.0f64 - a);
+                j += 1usize;
+            }
+            t += 1usize;
+        }
+
+        // 2. Hyperspherical SwiGLU MLP backward
+        let g_m_raw = l2_norm_rows_bwd(&g_m_norm, &lc.m_norm, &lc.r_m, t_len, d);
+        let mut g_act: Vec<f64> = vec![0.0f64; t_len * ff];
+        linear_bwd_accum(&g_m_raw, &lc.mlp_act, &lp.wd, &mut g_act, &mut lg.wd, t_len, ff, d);
+
+        let mut g_u: Vec<f64> = vec![0.0f64; t_len * ff];
+        let mut g_v: Vec<f64> = vec![0.0f64; t_len * ff];
+        let mut idx: usize = 0usize;
+        while idx < t_len * ff {
+            let vv = lc.mlp_v[idx];
+            let sig = math::f64_sigmoid(vv);
+            let sv = vv * sig;
+            let silu_prime = sig * (1.0f64 + vv * (1.0f64 - sig));
+            g_u[idx] = g_act[idx] * sv;
+            g_v[idx] = g_act[idx] * lc.mlp_u[idx] * silu_prime;
+            idx += 1usize;
+        }
+        linear_bwd_accum(&g_u, &lc.h_mid, &lp.wu, &mut g_h_mid, &mut lg.wu, t_len, d, ff);
+        linear_bwd_accum(&g_v, &lc.h_mid, &lp.wv_mlp, &mut g_h_mid, &mut lg.wv_mlp, t_len, d, ff);
+
+        // 3. Geodesic residual 1 backward
+        let g_mid_raw = l2_norm_rows_bwd(&g_h_mid, &lc.h_mid, &lc.r_mid, t_len, d);
+        let mut g_h_in: Vec<f64> = vec![0.0f64; t_len * d];
+        let mut g_o_norm: Vec<f64> = vec![0.0f64; t_len * d];
+        let mut alpha_a_sig: Vec<f64> = vec![0.0f64; d];
+        j = 0usize;
+        while j < d {
+            alpha_a_sig[j] = math::f64_sigmoid(lp.alpha_attn[j]);
+            j += 1usize;
+        }
+        t = 0usize;
+        while t < t_len {
+            let off = t * d;
+            j = 0usize;
+            while j < d {
+                let gr = g_mid_raw[off + j];
+                let a = alpha_a_sig[j];
+                g_h_in[off + j] = (1.0f64 - a) * gr;
+                g_o_norm[off + j] = a * gr;
+                let da_sig = gr * (lc.o_norm[off + j] - lc.h_in[off + j]);
+                lg.alpha_attn[j] = lg.alpha_attn[j] + da_sig * a * (1.0f64 - a);
+                j += 1usize;
+            }
+            t += 1usize;
+        }
+
+        // 4. Attention output projection backward
+        let g_o_raw = l2_norm_rows_bwd(&g_o_norm, &lc.o_norm, &lc.r_o, t_len, d);
+        let mut g_a: Vec<f64> = vec![0.0f64; t_len * d];
+        linear_bwd_accum(&g_o_raw, &lc.attn_a, &lp.wo, &mut g_a, &mut lg.wo, t_len, d, d);
+
+        // 5. Causal cosine attention backward
+        let mut g_q_rot: Vec<f64> = vec![0.0f64; t_len * d];
+        let mut g_k_rot: Vec<f64> = vec![0.0f64; t_len * d];
+        let mut g_v_proj: Vec<f64> = vec![0.0f64; t_len * d];
+        let mut hd: usize = 0usize;
+        while hd < nh {
+            let scale = lp.s_qk[hd];
+            let p_head_off = hd * t_len * t_len;
+            let mut g_sqk_h: f64 = 0.0f64;
+            t = 0usize;
+            while t < t_len {
+                let a_off = t * d + hd * dh;
+                let q_off = t * d + hd * dh;
+                let p_row_off = p_head_off + t * t_len;
+                let mut g_p_row: Vec<f64> = vec![0.0f64; t + 1usize];
+                let mut dot_gp_p: f64 = 0.0f64;
+                let mut s_i: usize = 0usize;
+                while s_i <= t {
+                    let p_val = lc.attn_p[p_row_off + s_i];
+                    let v_off = s_i * d + hd * dh;
+                    let mut gp: f64 = 0.0f64;
+                    j = 0usize;
+                    while j < dh {
+                        let ga_j = g_a[a_off + j];
+                        gp += ga_j * lc.v_proj[v_off + j];
+                        g_v_proj[v_off + j] = g_v_proj[v_off + j] + p_val * ga_j;
+                        j += 1usize;
+                    }
+                    g_p_row[s_i] = gp;
+                    dot_gp_p += gp * p_val;
+                    s_i += 1usize;
+                }
+                s_i = 0usize;
+                while s_i <= t {
+                    let p_val = lc.attn_p[p_row_off + s_i];
+                    let gs = p_val * (g_p_row[s_i] - dot_gp_p);
+                    let k_off = s_i * d + hd * dh;
+                    let mut qk_dot: f64 = 0.0f64;
+                    let g_qk = scale * gs;
+                    j = 0usize;
+                    while j < dh {
+                        let qj = lc.q_rot[q_off + j];
+                        let kj = lc.k_rot[k_off + j];
+                        qk_dot += qj * kj;
+                        g_q_rot[q_off + j] = g_q_rot[q_off + j] + g_qk * kj;
+                        g_k_rot[k_off + j] = g_k_rot[k_off + j] + g_qk * qj;
+                        j += 1usize;
+                    }
+                    g_sqk_h += gs * qk_dot;
+                    s_i += 1usize;
+                }
+                t += 1usize;
+            }
+            lg.s_qk[hd] = lg.s_qk[hd] + g_sqk_h;
+            hd += 1usize;
+        }
+
+        // Apply inverse RoPE to get gradients w.r.t. normalized Q and K
+        let g_q_norm = apply_rope_inv_vec(&g_q_rot, t_len, nh, dh, &cache.rope_cos, &cache.rope_sin);
+        let g_k_norm = apply_rope_inv_vec(&g_k_rot, t_len, nh, dh, &cache.rope_cos, &cache.rope_sin);
+
+        // Per-head QK L2-norm backward
+        let mut g_q_raw: Vec<f64> = vec![0.0f64; t_len * d];
+        let mut g_k_raw: Vec<f64> = vec![0.0f64; t_len * d];
+        t = 0usize;
+        while t < t_len {
+            hd = 0usize;
+            while hd < nh {
+                let base = t * d + hd * dh;
+                let mut dq: f64 = 0.0f64;
+                let mut dk: f64 = 0.0f64;
+                j = 0usize;
+                while j < dh {
+                    dq += g_q_norm[base + j] * lc.q_norm[base + j];
+                    dk += g_k_norm[base + j] * lc.k_norm[base + j];
+                    j += 1usize;
+                }
+                let inv_q = 1.0f64 / lc.r_q[t * nh + hd];
+                let inv_k = 1.0f64 / lc.r_k[t * nh + hd];
+                j = 0usize;
+                while j < dh {
+                    g_q_raw[base + j] = (g_q_norm[base + j] - dq * lc.q_norm[base + j]) * inv_q;
+                    g_k_raw[base + j] = (g_k_norm[base + j] - dk * lc.k_norm[base + j]) * inv_k;
+                    j += 1usize;
+                }
+                hd += 1usize;
+            }
+            t += 1usize;
+        }
+
+        linear_bwd_accum(&g_q_raw, &lc.h_in, &lp.wq, &mut g_h_in, &mut lg.wq, t_len, d, d);
+        linear_bwd_accum(&g_k_raw, &lc.h_in, &lp.wk, &mut g_h_in, &mut lg.wk, t_len, d, d);
+        linear_bwd_accum(&g_v_proj, &lc.h_in, &lp.wv, &mut g_h_in, &mut lg.wv, t_len, d, d);
+
+        g_h = g_h_in;
+    }
+
+    // Input embedding backward
+    let g_h0_raw = l2_norm_rows_bwd(&g_h, &cache.h0, &cache.r0, t_len, d);
+    t = 0usize;
+    while t < t_len {
+        let tok_off = cache.tokens[t] * d;
+        let pos_off = t * d;
+        let mut j: usize = 0usize;
+        while j < d {
+            let gv = g_h0_raw[pos_off + j];
+            grads.w_tok[tok_off + j] = grads.w_tok[tok_off + j] + gv;
+            j += 1usize;
+        }
+        t += 1usize;
+    }
+}
+
+/// 5-step quintic Newton-Schulz orthogonalization of matrix U (rows x cols).
+/// Uses the transpose trick when rows < cols so the Gram matrix is always min(r,c) x min(r,c).
+fn newton_schulz_5(u: &[f64], rows: usize, cols: usize) -> Vec<f64> {
+    let a: f64 = 3.4445f64;
+    let b: f64 = -4.7750f64;
+    let c: f64 = 2.0315f64;
+
+    // Frobenius norm pre-scaling so singular values lie in [0, 1]
+    let mut frob2: f64 = 0.0f64;
+    let mut i: usize = 0usize;
+    while i < rows * cols {
+        frob2 += u[i] * u[i];
+        i += 1usize;
+    }
+    let frob = math::f64_sqrt(frob2);
+    if frob < 1e-12f64 {
+        return vec![0.0f64; rows * cols];
+    }
+    let inv_f = 1.0f64 / (frob + 1e-12f64);
+
+    let transposed = rows < cols;
+    let p = if transposed { cols } else { rows }; // p >= q
+    let q = if transposed { rows } else { cols };
+
+    let mut x: Vec<f64> = vec![0.0f64; p * q];
+    if transposed {
+        let mut r: usize = 0usize;
+        while r < rows {
+            let mut col: usize = 0usize;
+            while col < cols {
+                x[col * q + r] = u[r * cols + col] * inv_f;
+                col += 1usize;
+            }
+            r += 1usize;
+        }
+    } else {
+        i = 0usize;
+        while i < p * q {
+            x[i] = u[i] * inv_f;
+            i += 1usize;
+        }
+    }
+
+    let mut g: Vec<f64> = vec![0.0f64; q * q];
+    let mut g2: Vec<f64> = vec![0.0f64; q * q];
+    let mut x_next: Vec<f64> = vec![0.0f64; p * q];
+
+    let mut step: usize = 0usize;
+    while step < 5usize {
+        // G = X^T X  (q x q, symmetric)
+        let mut r1: usize = 0usize;
+        while r1 < q {
+            let mut r2: usize = r1;
+            while r2 < q {
+                let mut s: f64 = 0.0f64;
+                let mut k: usize = 0usize;
+                while k + 4usize <= p {
+                    s += x[k * q + r1] * x[k * q + r2]
+                        + x[(k + 1usize) * q + r1] * x[(k + 1usize) * q + r2]
+                        + x[(k + 2usize) * q + r1] * x[(k + 2usize) * q + r2]
+                        + x[(k + 3usize) * q + r1] * x[(k + 3usize) * q + r2];
+                    k += 4usize;
+                }
+                while k < p {
+                    s += x[k * q + r1] * x[k * q + r2];
+                    k += 1usize;
+                }
+                g[r1 * q + r2] = s;
+                g[r2 * q + r1] = s;
+                r2 += 1usize;
+            }
+            r1 += 1usize;
+        }
+        // G2 = b*G + c*(G * G)  (combine polynomial coeff into q x q matrix M = b*G + c*G^2!)
+        r1 = 0usize;
+        while r1 < q {
+            let mut r2: usize = 0usize;
+            while r2 < q {
+                let mut s: f64 = 0.0f64;
+                let mut k: usize = 0usize;
+                while k + 4usize <= q {
+                    s += g[r1 * q + k] * g[k * q + r2]
+                        + g[r1 * q + k + 1usize] * g[(k + 1usize) * q + r2]
+                        + g[r1 * q + k + 2usize] * g[(k + 2usize) * q + r2]
+                        + g[r1 * q + k + 3usize] * g[(k + 3usize) * q + r2];
+                    k += 4usize;
+                }
+                while k < q {
+                    s += g[r1 * q + k] * g[k * q + r2];
+                    k += 1usize;
+                }
+                g2[r1 * q + r2] = b * g[r1 * q + r2] + c * s;
+                r2 += 1usize;
+            }
+            r1 += 1usize;
+        }
+        // X_next = a * X + X * M
+        let mut pr: usize = 0usize;
+        while pr < p {
+            let x_off = pr * q;
+            let mut qc: usize = 0usize;
+            while qc < q {
+                let mut acc: f64 = a * x[x_off + qc];
+                let mut k: usize = 0usize;
+                while k + 4usize <= q {
+                    acc += x[x_off + k] * g2[k * q + qc]
+                        + x[x_off + k + 1usize] * g2[(k + 1usize) * q + qc]
+                        + x[x_off + k + 2usize] * g2[(k + 2usize) * q + qc]
+                        + x[x_off + k + 3usize] * g2[(k + 3usize) * q + qc];
+                    k += 4usize;
+                }
+                while k < q {
+                    acc += x[x_off + k] * g2[k * q + qc];
+                    k += 1usize;
+                }
+                x_next[x_off + qc] = acc;
+                qc += 1usize;
+            }
+            pr += 1usize;
+        }
+        i = 0usize;
+        while i < p * q {
+            x[i] = x_next[i];
+            i += 1usize;
+        }
+        step += 1usize;
+    }
+
+    if transposed {
+        let mut out: Vec<f64> = vec![0.0f64; rows * cols];
+        let mut r: usize = 0usize;
+        while r < rows {
+            let mut col: usize = 0usize;
+            while col < cols {
+                out[r * cols + col] = x[col * q + r];
+                col += 1usize;
+            }
+            r += 1usize;
+        }
+        out
+    } else {
+        x
+    }
+}
+
+fn adamw_update_vec(
+    w: &mut Vec<f64>,
+    g: &[f64],
+    m: &mut Vec<f64>,
+    v: &mut Vec<f64>,
+    lr: f64,
+    beta1: f64,
+    beta2: f64,
+    bc1: f64,
+    bc2: f64,
+    wd: f64,
+) {
+    let n = w.len();
+    let mut i: usize = 0usize;
+    while i < n {
+        let gi = g[i];
+        let mi = beta1 * m[i] + (1.0f64 - beta1) * gi;
+        let vi = beta2 * v[i] + (1.0f64 - beta2) * gi * gi;
+        m[i] = mi;
+        v[i] = vi;
+        let m_hat = mi / bc1;
+        let v_hat = vi / bc2;
+        w[i] = w[i] * (1.0f64 - lr * wd) - lr * m_hat / (math::f64_sqrt(v_hat) + 1e-8f64);
+        i += 1usize;
+    }
+}
+
+fn muon_update_matrix(
+    w: &mut Vec<f64>,
+    g: &[f64],
+    m: &mut Vec<f64>,
+    rows: usize,
+    cols: usize,
+    lr: f64,
+    beta: f64,
+) {
+    let n = rows * cols;
+    let mut u: Vec<f64> = vec![0.0f64; n];
+    let mut i: usize = 0usize;
+    while i < n {
+        let mi = beta * m[i] + g[i];
+        m[i] = mi;
+        u[i] = mi + beta * g[i]; // Nesterov lookahead
+        i += 1usize;
+    }
+    let orth = newton_schulz_5(&u, rows, cols);
+    let aspect = (rows as f64) / (cols as f64);
+    let scale = lr * math::f64_sqrt(if aspect > 1.0f64 { aspect } else { 1.0f64 });
+    i = 0usize;
+    while i < n {
+        w[i] = w[i] - scale * orth[i];
+        i += 1usize;
+    }
+    normalize_matrix_rows(w, rows, cols);
+}
+
+/// Apply one optimizer step (either Muon for 2D matrices + AdamW for 1D/embeddings,
+/// or pure AdamW when `use_muon == false` for matched optimizer ablation!).
+pub fn optimizer_step(
+    model: &mut ModelParams,
+    grads: &ModelGrads,
+    opt: &mut OptState,
+    lr_muon: f64,
+    lr_adam: f64,
+    use_muon: bool,
+) {
+    opt.step += 1usize;
+    let step_f = opt.step as f64;
+    let beta1: f64 = 0.9f64;
+    let beta2: f64 = 0.95f64;
+    let bc1 = 1.0f64 - math::f64_pow(beta1, step_f);
+    let bc2 = 1.0f64 - math::f64_pow(beta2, step_f);
+    let d = model.cfg.d_model;
+    let ff = model.cfg.d_ff;
+    let v_sz = model.cfg.vocab_size;
+    let max_t = model.cfg.max_seq_len;
+
+    // Embeddings & output head (AdamW + hypersphere row projection)
+    adamw_update_vec(&mut model.w_tok, &grads.w_tok, &mut opt.m_wtok, &mut opt.v_wtok, lr_adam, beta1, beta2, bc1, bc2, 0.0f64);
+    normalize_matrix_rows(&mut model.w_tok, v_sz, d);
+
+    adamw_update_vec(&mut model.w_out, &grads.w_out, &mut opt.m_wout, &mut opt.v_wout, lr_adam, beta1, beta2, bc1, bc2, 0.0f64);
+    normalize_matrix_rows(&mut model.w_out, v_sz, d);
+
+    // Scalar s_z
+    let gsz = grads.s_z;
+    opt.m_sz = beta1 * opt.m_sz + (1.0f64 - beta1) * gsz;
+    opt.v_sz = beta2 * opt.v_sz + (1.0f64 - beta2) * gsz * gsz;
+    model.s_z = math::f64_clamp(
+        model.s_z - lr_adam * (opt.m_sz / bc1) / (math::f64_sqrt(opt.v_sz / bc2) + 1e-8f64),
+        1.0f64,
+        32.0f64,
+    );
+
+    // Transformer layers
+    let n_layers = model.cfg.n_layers;
+    let mut l: usize = 0usize;
+    while l < n_layers {
+        let lp = &mut model.layers[l];
+        let lg = &grads.layers[l];
+        let lo = &mut opt.layers[l];
+
+        if use_muon {
+            muon_update_matrix(&mut lp.wq, &lg.wq, &mut lo.m_wq, d, d, lr_muon, 0.90f64);
+            muon_update_matrix(&mut lp.wk, &lg.wk, &mut lo.m_wk, d, d, lr_muon, 0.90f64);
+            muon_update_matrix(&mut lp.wv, &lg.wv, &mut lo.m_wv, d, d, lr_muon, 0.90f64);
+            muon_update_matrix(&mut lp.wo, &lg.wo, &mut lo.m_wo, d, d, lr_muon, 0.90f64);
+            muon_update_matrix(&mut lp.wu, &lg.wu, &mut lo.m_wu, ff, d, lr_muon, 0.90f64);
+            muon_update_matrix(&mut lp.wv_mlp, &lg.wv_mlp, &mut lo.m_wv_mlp, ff, d, lr_muon, 0.90f64);
+            muon_update_matrix(&mut lp.wd, &lg.wd, &mut lo.m_wd, d, ff, lr_muon, 0.90f64);
+        } else {
+            adamw_update_vec(&mut lp.wq, &lg.wq, &mut lo.m_wq, &mut lo.v_wq, lr_adam, beta1, beta2, bc1, bc2, 0.0f64);
+            normalize_matrix_rows(&mut lp.wq, d, d);
+            adamw_update_vec(&mut lp.wk, &lg.wk, &mut lo.m_wk, &mut lo.v_wk, lr_adam, beta1, beta2, bc1, bc2, 0.0f64);
+            normalize_matrix_rows(&mut lp.wk, d, d);
+            adamw_update_vec(&mut lp.wv, &lg.wv, &mut lo.m_wv, &mut lo.v_wv, lr_adam, beta1, beta2, bc1, bc2, 0.0f64);
+            normalize_matrix_rows(&mut lp.wv, d, d);
+            adamw_update_vec(&mut lp.wo, &lg.wo, &mut lo.m_wo, &mut lo.v_wo, lr_adam, beta1, beta2, bc1, bc2, 0.0f64);
+            normalize_matrix_rows(&mut lp.wo, d, d);
+            adamw_update_vec(&mut lp.wu, &lg.wu, &mut lo.m_wu, &mut lo.v_wu, lr_adam, beta1, beta2, bc1, bc2, 0.0f64);
+            normalize_matrix_rows(&mut lp.wu, ff, d);
+            adamw_update_vec(&mut lp.wv_mlp, &lg.wv_mlp, &mut lo.m_wv_mlp, &mut lo.v_wv_mlp, lr_adam, beta1, beta2, bc1, bc2, 0.0f64);
+            normalize_matrix_rows(&mut lp.wv_mlp, ff, d);
+            adamw_update_vec(&mut lp.wd, &lg.wd, &mut lo.m_wd, &mut lo.v_wd, lr_adam, beta1, beta2, bc1, bc2, 0.0f64);
+            normalize_matrix_rows(&mut lp.wd, d, ff);
+        }
+
+        // 1D scales & eigen learning rates (always AdamW)
+        adamw_update_vec(&mut lp.s_qk, &lg.s_qk, &mut lo.m_sqk, &mut lo.v_sqk, lr_adam, beta1, beta2, bc1, bc2, 0.0f64);
+        let mut h_i: usize = 0usize;
+        while h_i < lp.s_qk.len() {
+            lp.s_qk[h_i] = math::f64_clamp(lp.s_qk[h_i], 0.5f64, 32.0f64);
+            h_i += 1usize;
+        }
+        adamw_update_vec(&mut lp.alpha_attn, &lg.alpha_attn, &mut lo.m_aa, &mut lo.v_aa, lr_adam, beta1, beta2, bc1, bc2, 0.0f64);
+        adamw_update_vec(&mut lp.alpha_mlp, &lg.alpha_mlp, &mut lo.m_am, &mut lo.v_am, lr_adam, beta1, beta2, bc1, bc2, 0.0f64);
+        let mut j: usize = 0usize;
+        while j < d {
+            lp.alpha_attn[j] = math::f64_clamp(lp.alpha_attn[j], -5.0f64, 3.0f64);
+            lp.alpha_mlp[j] = math::f64_clamp(lp.alpha_mlp[j], -5.0f64, 3.0f64);
+            j += 1usize;
+        }
+        l += 1usize;
+    }
+}
+
+/// Greedy next-token prediction from a prompt sequence (uses last `max_seq_len` tokens).
+pub fn predict_next_greedy(model: &ModelParams, tokens: &[usize]) -> usize {
+    let max_t = model.cfg.max_seq_len;
+    let start = if tokens.len() > max_t { tokens.len() - max_t } else { 0usize };
+    let mut ctx: Vec<usize> = Vec::new();
+    let mut i = start;
+    while i < tokens.len() {
+        ctx.push(tokens[i]);
+        i += 1usize;
+    }
+    let empty_t: Vec<usize> = Vec::new();
+    let (_, cache) = forward(model, &ctx, &empty_t);
+    let last_t = ctx.len() - 1usize;
+    let v_sz = model.cfg.vocab_size;
+    let off = last_t * v_sz;
+    let mut best_v: usize = 0usize;
+    let mut best_p: f64 = -1.0f64;
+    let mut v: usize = 0usize;
+    while v < v_sz {
+        if cache.probs[off + v] > best_p {
+            best_p = cache.probs[off + v];
+            best_v = v;
+        }
+        v += 1usize;
+    }
+    best_v
+}
+
+/// Serialize ModelParams to compact binary format (f32 weights for small disk footprint).
+pub fn serialize_model(model: &ModelParams) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    // Magic "LKJ2" = 0x324a4b4c
+    math::push_u32_le(&mut out, 0x324a_4b4cu32);
+    math::push_u32_le(&mut out, model.cfg.vocab_size as u32);
+    math::push_u32_le(&mut out, model.cfg.d_model as u32);
+    math::push_u32_le(&mut out, model.cfg.n_layers as u32);
+    math::push_u32_le(&mut out, model.cfg.n_heads as u32);
+    math::push_u32_le(&mut out, model.cfg.d_ff as u32);
+    math::push_u32_le(&mut out, model.cfg.max_seq_len as u32);
+    math::push_f32_le(&mut out, model.s_z as f32);
+
+    push_f64_slice_as_f32(&mut out, &model.w_tok);
+    push_f64_slice_as_f32(&mut out, &model.w_out);
+    let mut l: usize = 0usize;
+    while l < model.cfg.n_layers {
+        let lp = &model.layers[l];
+        push_f64_slice_as_f32(&mut out, &lp.wq);
+        push_f64_slice_as_f32(&mut out, &lp.wk);
+        push_f64_slice_as_f32(&mut out, &lp.wv);
+        push_f64_slice_as_f32(&mut out, &lp.wo);
+        push_f64_slice_as_f32(&mut out, &lp.s_qk);
+        push_f64_slice_as_f32(&mut out, &lp.alpha_attn);
+        push_f64_slice_as_f32(&mut out, &lp.wu);
+        push_f64_slice_as_f32(&mut out, &lp.wv_mlp);
+        push_f64_slice_as_f32(&mut out, &lp.wd);
+        push_f64_slice_as_f32(&mut out, &lp.alpha_mlp);
+        l += 1usize;
+    }
+    out
+}
+
+fn push_f64_slice_as_f32(out: &mut Vec<u8>, src: &[f64]) {
+    let mut i: usize = 0usize;
+    while i < src.len() {
+        math::push_f32_le(out, src[i] as f32);
+        i += 1usize;
+    }
+}
+
+fn read_f32_slice_as_f64(bytes: &[u8], off: &mut usize, count: usize) -> Vec<f64> {
+    let mut out: Vec<f64> = vec![0.0f64; count];
+    let mut i: usize = 0usize;
+    while i < count {
+        out[i] = math::read_f32_le(bytes, *off) as f64;
+        *off += 4usize;
+        i += 1usize;
+    }
+    out
+}
+
+pub fn deserialize_model(bytes: &[u8]) -> ModelParams {
+    let magic = math::read_u32_le(bytes, 0usize);
+    assert!(magic == 0x324a_4b4cu32, "invalid checkpoint magic");
+    let cfg = ModelConfig {
+        vocab_size: math::read_u32_le(bytes, 4usize) as usize,
+        d_model: math::read_u32_le(bytes, 8usize) as usize,
+        n_layers: math::read_u32_le(bytes, 12usize) as usize,
+        n_heads: math::read_u32_le(bytes, 16usize) as usize,
+        d_ff: math::read_u32_le(bytes, 20usize) as usize,
+        max_seq_len: math::read_u32_le(bytes, 24usize) as usize,
+    };
+    let s_z = math::read_f32_le(bytes, 28usize) as f64;
+    let mut off: usize = 32usize;
+    let d = cfg.d_model;
+    let ff = cfg.d_ff;
+    let nh = cfg.n_heads;
+
+    let w_tok = read_f32_slice_as_f64(bytes, &mut off, cfg.vocab_size * d);
+    let w_out = read_f32_slice_as_f64(bytes, &mut off, cfg.vocab_size * d);
+
+    let mut layers: Vec<LayerParams> = Vec::new();
+    let mut l: usize = 0usize;
+    while l < cfg.n_layers {
+        let wq = read_f32_slice_as_f64(bytes, &mut off, d * d);
+        let wk = read_f32_slice_as_f64(bytes, &mut off, d * d);
+        let wv = read_f32_slice_as_f64(bytes, &mut off, d * d);
+        let wo = read_f32_slice_as_f64(bytes, &mut off, d * d);
+        let s_qk = read_f32_slice_as_f64(bytes, &mut off, nh);
+        let alpha_attn = read_f32_slice_as_f64(bytes, &mut off, d);
+        let wu = read_f32_slice_as_f64(bytes, &mut off, ff * d);
+        let wv_mlp = read_f32_slice_as_f64(bytes, &mut off, ff * d);
+        let wd = read_f32_slice_as_f64(bytes, &mut off, d * ff);
+        let alpha_mlp = read_f32_slice_as_f64(bytes, &mut off, d);
+        layers.push(LayerParams { wq, wk, wv, wo, s_qk, alpha_attn, wu, wv_mlp, wd, alpha_mlp });
+        l += 1usize;
+    }
+    ModelParams { cfg, w_tok, layers, w_out, s_z }
+}

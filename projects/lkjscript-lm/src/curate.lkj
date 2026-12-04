@@ -1,0 +1,352 @@
+//! Pure-lkjscript unsupervised Spherical e-means corpus curator + matched random control.
+//!
+//! Reads `candidates.tsv` (format: `<domain>\t<escaped_text>\n`), ignores `<domain>` during
+//! curation (100% unsupervised), embeds each candidate onto the unit hypersphere S^{31}
+//! using character 2-gram/3-gram signed feature hashing, clusters into K=48 clusters via
+//! pure-lkjscript Spherical e-means (3 epochs, cost-based revival), compares distortion
+//! against 25-epoch pure-lkjscript Lloyd k-means, and writes:
+//!   - `train_emeans.txt` (cluster-stratified diverse selection, exact budget N_select)
+//!   - `train_random.txt` (uniform random selection, exact budget N_select)
+//!   - `curation_stats.txt` (clustering & post-hoc diversity metrics)
+
+mod math;
+mod tokenizer;
+mod emeans;
+
+fn unescape_text(raw: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1usize < raw.len() {
+            let nxt = raw[i + 1usize];
+            if nxt == b'n' {
+                out.push(b'\n');
+                i += 2usize;
+                continue;
+            } else if nxt == b't' {
+                out.push(b'\t');
+                i += 2usize;
+                continue;
+            } else if nxt == b'\\' {
+                out.push(b'\\');
+                i += 2usize;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1usize;
+    }
+    out
+}
+
+fn escape_text(raw: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0usize;
+    while i < raw.len() {
+        let b = raw[i];
+        if b == b'\n' {
+            out.push(b'\\');
+            out.push(b'n');
+        } else if b == b'\t' {
+            out.push(b'\\');
+            out.push(b't');
+        } else if b == b'\\' {
+            out.push(b'\\');
+            out.push(b'\\');
+        } else {
+            out.push(b);
+        }
+        i += 1usize;
+    }
+    out
+}
+
+fn starts_with_bytes(hay: &[u8], pat: &[u8]) -> bool {
+    if pat.len() > hay.len() { return false; }
+    let mut i: usize = 0usize;
+    while i < pat.len() {
+        if hay[i] != pat[i] { return false; }
+        i += 1usize;
+    }
+    true
+}
+
+fn is_boilerplate_rule(doc: &[u8]) -> bool {
+    starts_with_bytes(doc, b"NOTICE:") ||
+    starts_with_bytes(doc, b"LOG INFO") ||
+    starts_with_bytes(doc, b"FOOTER ") ||
+    starts_with_bytes(doc, b"BANNER ") ||
+    starts_with_bytes(doc, b"CACHE HIT") ||
+    starts_with_bytes(doc, b"NAV ")
+}
+
+fn domain_id(dom: &[u8]) -> usize {
+    if dom.len() >= 4usize && dom[0usize] == b'b' && dom[1usize] == b'o' { return 0usize; } // boilerplate
+    if dom.len() >= 4usize && dom[0usize] == b'p' && dom[1usize] == b'r' { return 1usize; } // prose
+    if dom.len() >= 4usize && dom[0usize] == b'c' && dom[1usize] == b'a' { return 2usize; } // calc
+    if dom.len() >= 2usize && dom[0usize] == b'k' && dom[1usize] == b'v' { return 3usize; } // kv
+    if dom.len() >= 4usize && dom[0usize] == b'r' && dom[1usize] == b'e' { return 4usize; } // read_file
+    5usize // multi_tool
+}
+
+pub fn main(mut out: Stdout, mut datadir: Directory, mut clock: Clock) {
+    let t_start = clock.nanoseconds().unwrap();
+    let mut cand_file = match datadir.open("candidates.tsv") {
+        Ok(f) => f,
+        Err(_) => panic!("failed to open candidates.tsv"),
+    };
+    let bytes = match cand_file.read_to_end() {
+        Ok(b) => b,
+        Err(_) => panic!("failed to read candidates.tsv"),
+    };
+
+    // Parse candidates.tsv lines: <domain>\t<escaped_text>\n
+    let mut domains: Vec<usize> = Vec::new();
+    let mut docs: Vec<Vec<u8>> = Vec::new();
+    let mut line_start: usize = 0usize;
+    let mut i: usize = 0usize;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'\n' {
+            if i > line_start {
+                let mut tab_pos: usize = i;
+                let mut j = line_start;
+                while j < i {
+                    if bytes[j] == b'\t' {
+                        tab_pos = j;
+                        break;
+                    }
+                    j += 1usize;
+                }
+                if tab_pos < i {
+                    let dom = domain_id(&bytes[line_start..tab_pos]);
+                    let txt = unescape_text(&bytes[tab_pos + 1usize..i]);
+                    domains.push(dom);
+                    docs.push(txt);
+                }
+            }
+            line_start = i + 1usize;
+        }
+        i += 1usize;
+    }
+
+    let n = docs.len();
+    let d: usize = 32usize;
+    let k: usize = 48usize;
+    let n_select: usize = if n >= 1200usize { 1200usize } else { n / 2usize };
+
+    // Embed every candidate onto S^{d-1}
+    let mut emb: Vec<f32> = vec![0.0f32; n * d];
+    let mut idx: usize = 0usize;
+    while idx < n {
+        let v = tokenizer::embed_text_sphere(&docs[idx], d);
+        let off = idx * d;
+        let mut j: usize = 0usize;
+        while j < d {
+            emb[off + j] = v[j];
+            j += 1usize;
+        }
+        idx += 1usize;
+    }
+
+    // Run Spherical e-means (3 epochs, cost-based revival)
+    let t_em0 = clock.nanoseconds().unwrap();
+    let cfg = emeans::EmeansConfig {
+        d,
+        k,
+        nepochs: 3.0f64,
+        batch_size: 0usize,
+        alpha0: 0.0f64,
+        batch_law: emeans::BATCH_LAW_THROUGHPUT,
+        revival_mode: emeans::REVIVAL_COST,
+        unused_threshold: emeans::UNUSED_THRESHOLD_DEFAULT,
+        spherical: true,
+        closing_handover: true,
+        seed: 2026u64,
+    };
+    let empty_f32: Vec<f32> = Vec::new();
+    let empty_perms: Vec<Vec<usize>> = Vec::new();
+    let empty_f64: Vec<f64> = Vec::new();
+    let em_res = emeans::train_emeans(&cfg, &emb, n, &empty_f32, &empty_f32, &empty_perms, &empty_f64);
+    let t_em1 = clock.nanoseconds().unwrap();
+    let (em_mse, em_assign) = emeans::evaluate_mse(&emb, n, &em_res.centroids, k, d, true);
+
+    // Run 25-epoch Lloyd k-means on exact same embeddings for head-to-head comparison
+    let t_ll0 = clock.nanoseconds().unwrap();
+    let (ll_c, _) = emeans::train_lloyd(&emb, n, d, k, 25usize, true, &empty_f32, 2026u64);
+    let t_ll1 = clock.nanoseconds().unwrap();
+    let (ll_mse, _) = emeans::evaluate_mse(&emb, n, &ll_c, k, d, true);
+
+    // Group document indices by e-means cluster and shuffle within each cluster
+    let mut buckets: Vec<Vec<usize>> = Vec::new();
+    let mut c: usize = 0usize;
+    while c < k {
+        buckets.push(Vec::new());
+        c += 1usize;
+    }
+    idx = 0usize;
+    while idx < n {
+        buckets[em_assign[idx]].push(idx);
+        idx += 1usize;
+    }
+    let mut rng = math::Rng::new(9001u64);
+    c = 0usize;
+    while c < k {
+        rng.shuffle_usize(&mut buckets[c]);
+        c += 1usize;
+    }
+
+    // Treatment: unsupervised cluster-stratified round-robin selection (deduplicates dense clusters)
+    let mut em_selected: Vec<usize> = Vec::new();
+    let mut cursors: Vec<usize> = vec![0usize; k];
+    while em_selected.len() < n_select {
+        let mut progressed = false;
+        c = 0usize;
+        while c < k && em_selected.len() < n_select {
+            if cursors[c] < buckets[c].len() {
+                em_selected.push(buckets[c][cursors[c]]);
+                cursors[c] = cursors[c] + 1usize;
+                progressed = true;
+            }
+            c += 1usize;
+        }
+        if !progressed { break; }
+    }
+    // Shuffle selected order so mini-batches are IID across clusters
+    rng.shuffle_usize(&mut em_selected);
+
+    // Control: uniform random selection of exact same N_select documents
+    let mut all_idx: Vec<usize> = Vec::new();
+    idx = 0usize;
+    while idx < n { all_idx.push(idx); idx += 1usize; }
+    let mut rng_ctrl = math::Rng::new(9002u64);
+    rng_ctrl.shuffle_usize(&mut all_idx);
+    let mut rand_selected: Vec<usize> = Vec::new();
+    idx = 0usize;
+    while idx < n_select {
+        rand_selected.push(all_idx[idx]);
+        idx += 1usize;
+    }
+
+    // Control: rule-based boilerplate-filter selection of exact same N_select documents
+    let t_rule0 = clock.nanoseconds().unwrap();
+    let mut rule_passed: Vec<usize> = Vec::new();
+    let mut rule_failed: Vec<usize> = Vec::new();
+    idx = 0usize;
+    while idx < n {
+        if !is_boilerplate_rule(&docs[idx]) {
+            rule_passed.push(idx);
+        } else {
+            rule_failed.push(idx);
+        }
+        idx += 1usize;
+    }
+    let n_kept = rule_passed.len();
+    let mut rng_rule = math::Rng::new(9003u64);
+    rng_rule.shuffle_usize(&mut rule_passed);
+    rng_rule.shuffle_usize(&mut rule_failed);
+    let mut rule_selected: Vec<usize> = Vec::new();
+    idx = 0usize;
+    while idx < rule_passed.len() && rule_selected.len() < n_select {
+        rule_selected.push(rule_passed[idx]);
+        idx += 1usize;
+    }
+    idx = 0usize;
+    while idx < rule_failed.len() && rule_selected.len() < n_select {
+        rule_selected.push(rule_failed[idx]);
+        idx += 1usize;
+    }
+    let t_rule1 = clock.nanoseconds().unwrap();
+    let rule_ms = (t_rule1 - t_rule0) / 1_000_000usize;
+
+    // Write train_emeans.txt and train_random.txt (one escaped document per line)
+    let mut em_bytes: Vec<u8> = Vec::new();
+    let mut em_dom_counts: Vec<usize> = vec![0usize; 6usize];
+    let mut em_total_chars: usize = 0usize;
+    idx = 0usize;
+    while idx < em_selected.len() {
+        let doc_i = em_selected[idx];
+        em_dom_counts[domains[doc_i]] = em_dom_counts[domains[doc_i]] + 1usize;
+        em_total_chars += docs[doc_i].len();
+        let esc = escape_text(&docs[doc_i]);
+        let mut b_i: usize = 0usize;
+        while b_i < esc.len() { em_bytes.push(esc[b_i]); b_i += 1usize; }
+        em_bytes.push(b'\n');
+        idx += 1usize;
+    }
+    let mut em_file = datadir.create("train_emeans.txt").unwrap();
+    em_file.write_all(&em_bytes).unwrap();
+
+    let mut rd_bytes: Vec<u8> = Vec::new();
+    let mut rd_dom_counts: Vec<usize> = vec![0usize; 6usize];
+    let mut rd_total_chars: usize = 0usize;
+    idx = 0usize;
+    while idx < rand_selected.len() {
+        let doc_i = rand_selected[idx];
+        rd_dom_counts[domains[doc_i]] = rd_dom_counts[domains[doc_i]] + 1usize;
+        rd_total_chars += docs[doc_i].len();
+        let esc = escape_text(&docs[doc_i]);
+        let mut b_i: usize = 0usize;
+        while b_i < esc.len() { rd_bytes.push(esc[b_i]); b_i += 1usize; }
+        rd_bytes.push(b'\n');
+        idx += 1usize;
+    }
+    let mut rd_file = datadir.create("train_random.txt").unwrap();
+    rd_file.write_all(&rd_bytes).unwrap();
+
+    // Write train_rule.txt
+    let mut ru_bytes: Vec<u8> = Vec::new();
+    let mut ru_dom_counts: Vec<usize> = vec![0usize; 6usize];
+    let mut ru_total_chars: usize = 0usize;
+    idx = 0usize;
+    while idx < rule_selected.len() {
+        let doc_i = rule_selected[idx];
+        ru_dom_counts[domains[doc_i]] = ru_dom_counts[domains[doc_i]] + 1usize;
+        ru_total_chars += docs[doc_i].len();
+        let esc = escape_text(&docs[doc_i]);
+        let mut b_i: usize = 0usize;
+        while b_i < esc.len() { ru_bytes.push(esc[b_i]); b_i += 1usize; }
+        ru_bytes.push(b'\n');
+        idx += 1usize;
+    }
+    let mut ru_file = datadir.create("train_rule.txt").unwrap();
+    ru_file.write_all(&ru_bytes).unwrap();
+
+    // Compute raw candidate domain counts for stats
+    let mut raw_dom_counts: Vec<usize> = vec![0usize; 6usize];
+    idx = 0usize;
+    while idx < n {
+        raw_dom_counts[domains[idx]] = raw_dom_counts[domains[idx]] + 1usize;
+        idx += 1usize;
+    }
+
+    let em_ms = (t_em1 - t_em0) / 1_000_000usize;
+    let ll_ms = (t_ll1 - t_ll0) / 1_000_000usize;
+    let tot_ms = (clock.nanoseconds().unwrap() - t_start) / 1_000_000usize;
+    let em_mse_s = math::fmt_f64(em_mse, 6usize);
+    let ll_mse_s = math::fmt_f64(ll_mse, 6usize);
+    let nsp = em_res.n_splits;
+    let bsz = em_res.recipe.batch_size;
+    let em_d0 = em_dom_counts[0usize]; let em_d1 = em_dom_counts[1usize]; let em_d2 = em_dom_counts[2usize];
+    let em_d3 = em_dom_counts[3usize]; let em_d4 = em_dom_counts[4usize]; let em_d5 = em_dom_counts[5usize];
+    let rd_d0 = rd_dom_counts[0usize]; let rd_d1 = rd_dom_counts[1usize]; let rd_d2 = rd_dom_counts[2usize];
+    let rd_d3 = rd_dom_counts[3usize]; let rd_d4 = rd_dom_counts[4usize]; let rd_d5 = rd_dom_counts[5usize];
+    let ru_d0 = ru_dom_counts[0usize]; let ru_d1 = ru_dom_counts[1usize]; let ru_d2 = ru_dom_counts[2usize];
+    let ru_d3 = ru_dom_counts[3usize]; let ru_d4 = ru_dom_counts[4usize]; let ru_d5 = ru_dom_counts[5usize];
+    let rw_d0 = raw_dom_counts[0usize]; let rw_d1 = raw_dom_counts[1usize]; let rw_d2 = raw_dom_counts[2usize];
+    let rw_d3 = raw_dom_counts[3usize]; let rw_d4 = raw_dom_counts[4usize]; let rw_d5 = raw_dom_counts[5usize];
+
+    let report = format!(
+        "n_candidates={n} n_select={n_select} d={d} k={k}\n\
+         emeans_3ep: mse={em_mse_s} time_ms={em_ms} batch={bsz} splits={nsp}\n\
+         lloyd_25ep: mse={ll_mse_s} time_ms={ll_ms}\n\
+         raw_domains:    boilerplate={rw_d0} prose={rw_d1} calc={rw_d2} kv={rw_d3} read_file={rw_d4} multi_tool={rw_d5}\n\
+         emeans_domains: boilerplate={em_d0} prose={em_d1} calc={em_d2} kv={em_d3} read_file={em_d4} multi_tool={em_d5} chars={em_total_chars}\n\
+         random_domains: boilerplate={rd_d0} prose={rd_d1} calc={rd_d2} kv={rd_d3} read_file={rd_d4} multi_tool={rd_d5} chars={rd_total_chars}\n\
+         rule_domains:    boilerplate={ru_d0} prose={ru_d1} calc={ru_d2} kv={ru_d3} read_file={ru_d4} multi_tool={ru_d5} chars={ru_total_chars}\n\
+         rule_filter: kept={n_kept} time_ms={rule_ms}\n\
+         total_time_ms={tot_ms}\n"
+    );
+    let mut st_file = datadir.create("curation_stats.txt").unwrap();
+    st_file.write_all(report.as_bytes()).unwrap();
+    out.write(report.as_bytes());
+}
