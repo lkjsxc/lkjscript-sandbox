@@ -1,7 +1,8 @@
-# Ignored local build, toolchain, cache, dataset, checkpoint, and venv artifacts
+# Ignored local build, toolchain, cache, dataset, checkpoint, worktree, and venv artifacts
 .toolchain/
 .cache/
 .venv/
+.work/
 target/
 artifacts/
 data/
