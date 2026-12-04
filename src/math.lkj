@@ -1,0 +1,419 @@
+//! Pure-lkjscript numerical math, float formatting/parsing, and deterministic RNG.
+//! Workaround for lkjscript lacking f64 methods (sqrt/floor/abs/to_le_bytes),
+//! transcendental functions (exp/ln/log2/pow/cos/sin/tanh), and float format!.
+
+pub const PI: f64 = 3.14159265358979323846f64;
+pub const TWO_PI: f64 = 6.28318530717958647692f64;
+pub const HALF_PI: f64 = 1.57079632679489661923f64;
+pub const LN2: f64 = 0.69314718055994530942f64;
+pub const INV_LN2: f64 = 1.44269504088896340736f64;
+
+pub fn f64_abs(x: f64) -> f64 {
+    f64::from_bits(x.to_bits() & 0x7fff_ffff_ffff_ffffu64)
+}
+
+pub fn f64_is_nan(x: f64) -> bool {
+    (x.to_bits() & 0x7fff_ffff_ffff_ffffu64) > 0x7ff0_0000_0000_0000u64
+}
+
+pub fn f64_is_finite(x: f64) -> bool {
+    (x.to_bits() & 0x7fff_ffff_ffff_ffffu64) < 0x7ff0_0000_0000_0000u64
+}
+
+pub fn f64_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+pub fn f64_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+pub fn f64_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn f64_trunc(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let exp = (bits >> 52) & 0x7ffu64;
+    if exp < 1023u64 {
+        return f64::from_bits(bits & 0x8000_0000_0000_0000u64);
+    }
+    if exp >= 1075u64 {
+        return x;
+    }
+    let shift = 1075u64 - exp;
+    let mask = !((1u64 << shift) - 1u64);
+    f64::from_bits(bits & mask)
+}
+
+pub fn f64_floor(x: f64) -> f64 {
+    let t = f64_trunc(x);
+    if x < t { t - 1.0f64 } else { t }
+}
+
+pub fn f64_ceil(x: f64) -> f64 {
+    let t = f64_trunc(x);
+    if x > t { t + 1.0f64 } else { t }
+}
+
+pub fn f64_round_ties_even(x: f64) -> f64 {
+    if !f64_is_finite(x) {
+        return x;
+    }
+    let t = f64_trunc(x);
+    let frac = f64_abs(x - t);
+    if frac > 0.5f64 {
+        if x >= 0.0f64 { t + 1.0f64 } else { t - 1.0f64 }
+    } else if frac < 0.5f64 {
+        t
+    } else {
+        let ti = t as i64;
+        if (ti & 1i64) != 0i64 {
+            if x >= 0.0f64 { t + 1.0f64 } else { t - 1.0f64 }
+        } else {
+            t
+        }
+    }
+}
+
+pub fn f64_sqrt(x: f64) -> f64 {
+    if x <= 0.0f64 {
+        if x == 0.0f64 { return x; }
+        return f64::from_bits(0x7ff8_0000_0000_0000u64);
+    }
+    if !f64_is_finite(x) {
+        return x;
+    }
+    // Initial guess from bit-halving exponent (IEEE 754 trick)
+    let bits = x.to_bits();
+    let guess_bits = (bits >> 1) + 0x1ff8_0000_0000_0000u64;
+    let mut g = f64::from_bits(guess_bits);
+    // 7 Newton-Raphson iterations give full 53-bit precision
+    let mut iter: usize = 0usize;
+    while iter < 7usize {
+        g = 0.5f64 * (g + x / g);
+        iter += 1usize;
+    }
+    g
+}
+
+/// Natural logarithm ln(x) for x > 0 to ~1e-15 accuracy.
+pub fn f64_ln(x: f64) -> f64 {
+    if x <= 0.0f64 {
+        if x == 0.0f64 {
+            return f64::from_bits(0xfff0_0000_0000_0000u64); // -inf
+        }
+        return f64::from_bits(0x7ff8_0000_0000_0000u64); // NaN
+    }
+    // Normalize subnormals by multiplying by 2^52
+    let mut v = x;
+    let mut exp_bias: i64 = 1023i64;
+    let mut bits = v.to_bits();
+    if ((bits >> 52) & 0x7ffu64) == 0u64 {
+        v = v * 4503599627370496.0f64; // 2^52
+        bits = v.to_bits();
+        exp_bias = 1023i64 + 52i64;
+    }
+    let raw_exp = ((bits >> 52) & 0x7ffu64) as i64;
+    let mut k = raw_exp - exp_bias;
+    // Mantissa m in [1, 2)
+    let m_bits = (bits & 0x000f_ffff_ffff_ffffu64) | 0x3ff0_0000_0000_0000u64;
+    let mut m = f64::from_bits(m_bits);
+    // Reduce to [sqrt(0.5), sqrt(2)] so |t| <= 0.1716
+    if m > 1.4142135623730951f64 {
+        m = m * 0.5f64;
+        k += 1i64;
+    }
+    let t = (m - 1.0f64) / (m + 1.0f64);
+    let t2 = t * t;
+    // ln(m) = 2 * t * (1 + t^2/3 + t^4/5 + ... + t^14/15)
+    let poly = 1.0f64 + t2 * (
+        0.3333333333333333f64 + t2 * (
+        0.2f64 + t2 * (
+        0.14285714285714285f64 + t2 * (
+        0.1111111111111111f64 + t2 * (
+        0.09090909090909091f64 + t2 * (
+        0.07692307692307693f64 + t2 * (
+        0.06666666666666667f64 + t2 * 0.058823529411764705f64)))))));
+    (k as f64) * LN2 + 2.0f64 * t * poly
+}
+
+pub fn f64_log2(x: f64) -> f64 {
+    f64_ln(x) * INV_LN2
+}
+
+/// Exponential exp(x) to ~1e-15 accuracy with safe overflow/underflow clamping.
+pub fn f64_exp(x: f64) -> f64 {
+    if x > 709.78f64 {
+        return f64::from_bits(0x7ff0_0000_0000_0000u64); // +inf
+    }
+    if x < -708.39f64 {
+        return 0.0f64;
+    }
+    let kf = f64_round_ties_even(x * INV_LN2);
+    let k = kf as i64;
+    // Split LN2 for high precision range reduction
+    let r = x - kf * 0.6931471803691238f64 - kf * 1.9082149292705877e-10f64;
+    // 11-term Taylor polynomial for exp(r), |r| <= 0.347
+    let mut term = 1.0f64;
+    let mut sum = 1.0f64;
+    let mut i: usize = 1usize;
+    while i <= 12usize {
+        term = term * r / (i as f64);
+        sum = sum + term;
+        i += 1usize;
+    }
+    // Multiply by 2^k via IEEE 754 exponent construction
+    let scale_bits = ((k + 1023i64) as u64) << 52;
+    sum * f64::from_bits(scale_bits)
+}
+
+pub fn f64_pow(base: f64, exp: f64) -> f64 {
+    if exp == 0.0f64 { return 1.0f64; }
+    if base == 0.0f64 { return 0.0f64; }
+    f64_exp(exp * f64_ln(base))
+}
+
+/// Cosine cos(x) for arbitrary finite x to ~1e-15 accuracy.
+pub fn f64_cos(x: f64) -> f64 {
+    let mut ax = f64_abs(x);
+    let q = f64_floor(ax / TWO_PI);
+    ax = ax - q * TWO_PI;
+    // Reduce to [0, pi]
+    if ax > PI {
+        ax = TWO_PI - ax;
+    }
+    // Reduce to [0, pi/2] tracking sign
+    let mut sign = 1.0f64;
+    if ax > HALF_PI {
+        ax = PI - ax;
+        sign = -1.0f64;
+    }
+    let x2 = ax * ax;
+    // Degree-20 Taylor series for cos(ax) on [0, pi/2]
+    let mut term = 1.0f64;
+    let mut sum = 1.0f64;
+    let mut i: usize = 1usize;
+    while i <= 10usize {
+        let d1 = (2usize * i - 1usize) as f64;
+        let d2 = (2usize * i) as f64;
+        term = -term * x2 / (d1 * d2);
+        sum = sum + term;
+        i += 1usize;
+    }
+    sign * sum
+}
+
+pub fn f64_sin(x: f64) -> f64 {
+    f64_cos(x - HALF_PI)
+}
+
+pub fn f64_sigmoid(x: f64) -> f64 {
+    if x >= 0.0f64 {
+        1.0f64 / (1.0f64 + f64_exp(-x))
+    } else {
+        let e = f64_exp(x);
+        e / (1.0f64 + e)
+    }
+}
+
+pub fn f64_tanh(x: f64) -> f64 {
+    if x > 20.0f64 { return 1.0f64; }
+    if x < -20.0f64 { return -1.0f64; }
+    let e2 = f64_exp(2.0f64 * x);
+    (e2 - 1.0f64) / (e2 + 1.0f64)
+}
+
+pub fn f32_exp(x: f32) -> f32 {
+    f64_exp(x as f64) as f32
+}
+
+pub fn f32_sigmoid(x: f32) -> f32 {
+    f64_sigmoid(x as f64) as f32
+}
+
+pub fn f32_silu(x: f32) -> f32 {
+    x * f32_sigmoid(x)
+}
+
+pub fn f32_nextafter_pos_inf(v: f32) -> f32 {
+    let bits = v.to_bits();
+    if (bits & 0x7fff_ffffu32) >= 0x7f80_0000u32 {
+        if bits == 0xff80_0000u32 {
+            return f32::from_bits(0xff7f_ffffu32);
+        }
+        return v;
+    }
+    if (bits & 0x7fff_ffffu32) == 0u32 {
+        return f32::from_bits(1u32);
+    }
+    if (bits >> 31) == 0u32 {
+        f32::from_bits(bits + 1u32)
+    } else {
+        f32::from_bits(bits - 1u32)
+    }
+}
+
+pub fn f32_nextafter_neg_inf(v: f32) -> f32 {
+    let bits = v.to_bits();
+    if (bits & 0x7fff_ffffu32) >= 0x7f80_0000u32 {
+        if bits == 0x7f80_0000u32 {
+            return f32::from_bits(0x7f7f_ffffu32);
+        }
+        return v;
+    }
+    if (bits & 0x7fff_ffffu32) == 0u32 {
+        return f32::from_bits(0x8000_0001u32);
+    }
+    if (bits >> 31) == 0u32 {
+        f32::from_bits(bits - 1u32)
+    } else {
+        f32::from_bits(bits + 1u32)
+    }
+}
+
+/// Format an f64 with fixed decimal places (workaround for missing float format!).
+pub fn fmt_f64(value: f64, decimals: usize) -> String {
+    if f64_is_nan(value) {
+        return "NaN".to_string();
+    }
+    if !f64_is_finite(value) {
+        if value < 0.0f64 { return "-inf".to_string(); }
+        return "inf".to_string();
+    }
+    let neg = value < 0.0f64;
+    let abs_v = f64_abs(value);
+    let mut scale: u64 = 1u64;
+    let mut d: usize = 0usize;
+    while d < decimals && d < 9usize {
+        scale = scale * 10u64;
+        d += 1usize;
+    }
+    let scaled = f64_floor(abs_v * (scale as f64) + 0.5f64) as u64;
+    let int_part = scaled / scale;
+    let frac_part = scaled % scale;
+    let sign_str = if neg && scaled > 0u64 { "-" } else { "" };
+    if decimals == 0usize {
+        return format!("{sign_str}{int_part}");
+    }
+    // Zero-pad fractional part to `decimals` digits
+    let mut digits: Vec<u8> = vec![b'0'; decimals];
+    let mut rem = frac_part;
+    let mut pos = decimals;
+    while pos > 0usize {
+        pos -= 1usize;
+        digits[pos] = b'0' + ((rem % 10u64) as u8);
+        rem = rem / 10u64;
+    }
+    let frac_str = std::str::from_utf8(&digits).unwrap();
+    format!("{sign_str}{int_part}.{frac_str}")
+}
+
+/// Read little-endian u32/u64/f32/f64 from byte slices.
+pub fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
+    (bytes[off] as u32)
+        | ((bytes[off + 1usize] as u32) << 8)
+        | ((bytes[off + 2usize] as u32) << 16)
+        | ((bytes[off + 3usize] as u32) << 24)
+}
+
+pub fn read_i64_le(bytes: &[u8], off: usize) -> i64 {
+    let lo = read_u32_le(bytes, off) as u64;
+    let hi = read_u32_le(bytes, off + 4usize) as u64;
+    (lo | (hi << 32)) as i64
+}
+
+pub fn read_f32_le(bytes: &[u8], off: usize) -> f32 {
+    f32::from_bits(read_u32_le(bytes, off))
+}
+
+pub fn read_f64_le(bytes: &[u8], off: usize) -> f64 {
+    let lo = read_u32_le(bytes, off) as u64;
+    let hi = read_u32_le(bytes, off + 4usize) as u64;
+    f64::from_bits(lo | (hi << 32))
+}
+
+pub fn push_u32_le(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 0xffu32) as u8);
+    out.push(((v >> 8) & 0xffu32) as u8);
+    out.push(((v >> 16) & 0xffu32) as u8);
+    out.push(((v >> 24) & 0xffu32) as u8);
+}
+
+pub fn push_i64_le(out: &mut Vec<u8>, v: i64) {
+    let u = v as u64;
+    push_u32_le(out, (u & 0xffff_ffffu64) as u32);
+    push_u32_le(out, ((u >> 32) & 0xffff_ffffu64) as u32);
+}
+
+pub fn push_f32_le(out: &mut Vec<u8>, v: f32) {
+    push_u32_le(out, v.to_bits());
+}
+
+pub fn push_f64_le(out: &mut Vec<u8>, v: f64) {
+    let u = v.to_bits();
+    push_u32_le(out, (u & 0xffff_ffffu64) as u32);
+    push_u32_le(out, ((u >> 32) & 0xffff_ffffu64) as u32);
+}
+
+/// Deterministic SplitMix64 PRNG (self-contained, zero external deps).
+pub struct Rng {
+    state: u64,
+    has_spare: bool,
+    spare: f64,
+}
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng { state: seed, has_spare: false, spare: 0.0f64 }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15u64);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11ebu64);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform f64 in [0, 1).
+    pub fn next_f64(&mut self) -> f64 {
+        let bits = self.next_u64() >> 11;
+        (bits as f64) * (1.0f64 / 9007199254740992.0f64)
+    }
+
+    /// Uniform usize in [0, n).
+    pub fn next_usize(&mut self, n: usize) -> usize {
+        (self.next_u64() as usize) % n
+    }
+
+    /// Standard normal N(0, 1) via Box-Muller transform.
+    pub fn next_normal(&mut self) -> f64 {
+        if self.has_spare {
+            self.has_spare = false;
+            return self.spare;
+        }
+        let mut u1 = self.next_f64();
+        if u1 < 1e-15f64 {
+            u1 = 1e-15f64;
+        }
+        let u2 = self.next_f64();
+        let r = f64_sqrt(-2.0f64 * f64_ln(u1));
+        let theta = TWO_PI * u2;
+        self.spare = r * f64_sin(theta);
+        self.has_spare = true;
+        r * f64_cos(theta)
+    }
+
+    /// Fisher-Yates shuffle of a Vec<usize>.
+    pub fn shuffle_usize(&mut self, arr: &mut Vec<usize>) {
+        let mut i = arr.len();
+        while i > 1usize {
+            i -= 1usize;
+            let j = self.next_usize(i + 1usize);
+            let tmp = arr[i];
+            arr[i] = arr[j];
+            arr[j] = tmp;
+        }
+    }
+}
