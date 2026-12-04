@@ -2,7 +2,7 @@
 //! implemented from scratch in pure lkjscript (f64 arithmetic).
 //!
 //! Architecture (bold complementary method paired with Spherical e-means):
-//! - All token embeddings, positional embeddings, residual states, and weight rows live
+//! - All token embeddings, RoPE positional encodings, residual states, and weight rows live
 //!   on the unit hypersphere S^{d-1}.
 //! - Residual connections use geodesic spherical interpolation:
 //!     h_next = l2_norm(h + sigmoid(alpha_logit) * (h_block - h))
@@ -16,6 +16,92 @@
 use crate::math;
 
 pub const NORM_EPS: f64 = 1e-8f64;
+
+/// Build RoPE cosine and sine tables for positions 0..t_len and head dimension dh.
+/// dh must be even. Returns (cos_table, sin_table) each of size t_len * (dh/2).
+pub fn build_rope_tables(t_len: usize, dh: usize) -> (Vec<f64>, Vec<f64>) {
+    assert!(dh % 2usize == 0usize, "d_head must be even for RoPE");
+    let half = dh / 2usize;
+    let mut rope_cos: Vec<f64> = vec![0.0f64; t_len * half];
+    let mut rope_sin: Vec<f64> = vec![0.0f64; t_len * half];
+    let mut i: usize = 0usize;
+    while i < half {
+        let inv_freq: f64 = 1.0f64 / math::f64_pow(10000.0f64, ((2usize * i) as f64) / (dh as f64));
+        let mut t: usize = 0usize;
+        while t < t_len {
+            let angle: f64 = (t as f64) * inv_freq;
+            let idx = t * half + i;
+            rope_cos[idx] = math::f64_cos(angle);
+            rope_sin[idx] = math::f64_sin(angle);
+            t += 1usize;
+        }
+        i += 1usize;
+    }
+    (rope_cos, rope_sin)
+}
+
+/// Apply RoPE rotation to input x of shape [T * nh * dh] (flattened).
+/// cos_tbl and sin_tbl are of shape [T * half] where half = dh/2.
+/// For each position t, head hd, and pair index i in 0..half:
+///   y[2*i]   = x[2*i]   * cos - x[2*i+1] * sin
+///   y[2*i+1] = x[2*i]   * sin + x[2*i+1] * cos
+pub fn apply_rope_vec(x: &[f64], t_len: usize, nh: usize, dh: usize, cos_tbl: &[f64], sin_tbl: &[f64]) -> Vec<f64> {
+    assert!(dh % 2usize == 0usize, "d_head must be even for RoPE");
+    let half = dh / 2usize;
+    let total = t_len * nh * dh;
+    let mut y: Vec<f64> = vec![0.0f64; total];
+    let mut t: usize = 0usize;
+    while t < t_len {
+        let mut hd: usize = 0usize;
+        while hd < nh {
+            let base = (t * nh + hd) * dh;
+            let mut i: usize = 0usize;
+            while i < half {
+                let ci = cos_tbl[t * half + i];
+                let si = sin_tbl[t * half + i];
+                let x0 = x[base + 2usize * i];
+                let x1 = x[base + 2usize * i + 1usize];
+                y[base + 2usize * i] = x0 * ci - x1 * si;
+                y[base + 2usize * i + 1usize] = x0 * si + x1 * ci;
+                i += 1usize;
+            }
+            hd += 1usize;
+        }
+        t += 1usize;
+    }
+    y
+}
+
+/// Apply inverse RoPE rotation (transpose = rotate by -angle).
+/// For each position t, head hd, and pair index i in 0..half:
+///   y[2*i]   = x[2*i]   * cos + x[2*i+1] * sin
+///   y[2*i+1] = -x[2*i]  * sin + x[2*i+1] * cos
+pub fn apply_rope_inv_vec(x: &[f64], t_len: usize, nh: usize, dh: usize, cos_tbl: &[f64], sin_tbl: &[f64]) -> Vec<f64> {
+    assert!(dh % 2usize == 0usize, "d_head must be even for RoPE");
+    let half = dh / 2usize;
+    let total = t_len * nh * dh;
+    let mut y: Vec<f64> = vec![0.0f64; total];
+    let mut t: usize = 0usize;
+    while t < t_len {
+        let mut hd: usize = 0usize;
+        while hd < nh {
+            let base = (t * nh + hd) * dh;
+            let mut i: usize = 0usize;
+            while i < half {
+                let ci = cos_tbl[t * half + i];
+                let si = sin_tbl[t * half + i];
+                let x0 = x[base + 2usize * i];
+                let x1 = x[base + 2usize * i + 1usize];
+                y[base + 2usize * i] = x0 * ci + x1 * si;
+                y[base + 2usize * i + 1usize] = -x0 * si + x1 * ci;
+                i += 1usize;
+            }
+            hd += 1usize;
+        }
+        t += 1usize;
+    }
+    y
+}
 
 pub struct ModelConfig {
     pub vocab_size: usize,
@@ -35,7 +121,7 @@ impl ModelConfig {
         let d = self.d_model;
         let ff = self.d_ff;
         let per_layer = 4usize * d * d + 3usize * d * ff + self.n_heads + 2usize * d;
-        self.vocab_size * d + self.max_seq_len * d + self.n_layers * per_layer + self.vocab_size * d + 1usize
+        self.vocab_size * d + self.n_layers * per_layer + self.vocab_size * d + 1usize
     }
 }
 
@@ -57,7 +143,6 @@ pub struct LayerParams {
 pub struct ModelParams {
     pub cfg: ModelConfig,
     pub w_tok: Vec<f64>,        // vocab_size x d
-    pub w_pos: Vec<f64>,        // max_seq_len x d
     pub layers: Vec<LayerParams>,
     pub w_out: Vec<f64>,        // vocab_size x d
     pub s_z: f64,               // scalar logit temperature
@@ -78,7 +163,6 @@ pub struct LayerGrads {
 
 pub struct ModelGrads {
     pub w_tok: Vec<f64>,
-    pub w_pos: Vec<f64>,
     pub layers: Vec<LayerGrads>,
     pub w_out: Vec<f64>,
     pub s_z: f64,
@@ -102,7 +186,6 @@ pub struct LayerOptState {
 pub struct OptState {
     pub step: usize,
     pub m_wtok: Vec<f64>, pub v_wtok: Vec<f64>,
-    pub m_wpos: Vec<f64>, pub v_wpos: Vec<f64>,
     pub m_wout: Vec<f64>, pub v_wout: Vec<f64>,
     pub m_sz: f64, pub v_sz: f64,
     pub layers: Vec<LayerOptState>,
@@ -114,6 +197,8 @@ pub struct LayerCache {
     pub r_q: Vec<f64>,          // T x n_heads
     pub k_norm: Vec<f64>,       // T x d
     pub r_k: Vec<f64>,          // T x n_heads
+    pub q_rot: Vec<f64>,        // T x d
+    pub k_rot: Vec<f64>,        // T x d
     pub v_proj: Vec<f64>,       // T x d
     pub attn_p: Vec<f64>,       // n_heads x T x T
     pub attn_a: Vec<f64>,       // T x d
@@ -135,6 +220,8 @@ pub struct ForwardCache {
     pub tokens: Vec<usize>,
     pub h0: Vec<f64>,           // T x d
     pub r0: Vec<f64>,           // T
+    pub rope_cos: Vec<f64>,     // T x (dh/2)
+    pub rope_sin: Vec<f64>,     // T x (dh/2)
     pub layers: Vec<LayerCache>,
     pub h_final: Vec<f64>,      // T x d
     pub cos_logits: Vec<f64>,   // T x V
@@ -180,7 +267,6 @@ pub fn init_model(cfg: ModelConfig, seed: u64) -> ModelParams {
     let nh = cfg.n_heads;
 
     let w_tok = init_unit_matrix(&mut rng, cfg.vocab_size, d);
-    let w_pos = init_unit_matrix(&mut rng, cfg.max_seq_len, d);
     let w_out = init_unit_matrix(&mut rng, cfg.vocab_size, d);
 
     let mut layers: Vec<LayerParams> = Vec::new();
@@ -200,7 +286,7 @@ pub fn init_model(cfg: ModelConfig, seed: u64) -> ModelParams {
         layers.push(LayerParams { wq, wk, wv, wo, s_qk, alpha_attn, wu, wv_mlp, wd, alpha_mlp });
         l += 1usize;
     }
-    ModelParams { cfg, w_tok, w_pos, layers, w_out, s_z: 8.0f64 }
+    ModelParams { cfg, w_tok, layers, w_out, s_z: 8.0f64 }
 }
 
 pub fn zero_grads(cfg: &ModelConfig) -> ModelGrads {
@@ -226,7 +312,6 @@ pub fn zero_grads(cfg: &ModelConfig) -> ModelGrads {
     }
     ModelGrads {
         w_tok: vec![0.0f64; cfg.vocab_size * d],
-        w_pos: vec![0.0f64; cfg.max_seq_len * d],
         layers,
         w_out: vec![0.0f64; cfg.vocab_size * d],
         s_z: 0.0f64,
@@ -257,7 +342,6 @@ pub fn init_opt_state(cfg: &ModelConfig) -> OptState {
     OptState {
         step: 0usize,
         m_wtok: vec![0.0f64; cfg.vocab_size * d], v_wtok: vec![0.0f64; cfg.vocab_size * d],
-        m_wpos: vec![0.0f64; cfg.max_seq_len * d], v_wpos: vec![0.0f64; cfg.max_seq_len * d],
         m_wout: vec![0.0f64; cfg.vocab_size * d], v_wout: vec![0.0f64; cfg.vocab_size * d],
         m_sz: 0.0f64, v_sz: 0.0f64,
         layers,
@@ -405,7 +489,7 @@ pub fn forward(model: &ModelParams, tokens: &[usize], targets: &[usize]) -> (f64
     let ff = model.cfg.d_ff;
     let v_sz = model.cfg.vocab_size;
 
-    // Input embedding: h0 = l2_norm(w_tok[tok] + w_pos[pos])
+    // Input embedding: h0 = l2_norm(w_tok[tok])
     let mut h0_raw: Vec<f64> = vec![0.0f64; t_len * d];
     let mut t: usize = 0usize;
     while t < t_len {
@@ -414,13 +498,16 @@ pub fn forward(model: &ModelParams, tokens: &[usize], targets: &[usize]) -> (f64
         let pos_off = t * d;
         let mut j: usize = 0usize;
         while j < d {
-            h0_raw[pos_off + j] = model.w_tok[tok_off + j] + model.w_pos[pos_off + j];
+            h0_raw[pos_off + j] = model.w_tok[tok_off + j];
             j += 1usize;
         }
         t += 1usize;
     }
     let (h0, r0) = l2_norm_rows_fwd(&h0_raw, t_len, d);
     let mut h = h0.clone();
+
+    // Build RoPE tables once (same for all layers and heads)
+    let (rope_cos, rope_sin) = build_rope_tables(t_len, dh);
 
     let mut layer_caches: Vec<LayerCache> = Vec::new();
     let mut l_idx: usize = 0usize;
@@ -470,6 +557,10 @@ pub fn forward(model: &ModelParams, tokens: &[usize], targets: &[usize]) -> (f64
             t += 1usize;
         }
 
+        // Apply RoPE to normalized Q and K
+        let q_rot = apply_rope_vec(&q_norm, t_len, nh, dh, &rope_cos, &rope_sin);
+        let k_rot = apply_rope_vec(&k_norm, t_len, nh, dh, &rope_cos, &rope_sin);
+
         // Causal cosine attention
         let mut attn_p: Vec<f64> = vec![0.0f64; nh * t_len * t_len];
         let mut attn_a: Vec<f64> = vec![0.0f64; t_len * d];
@@ -489,7 +580,7 @@ pub fn forward(model: &ModelParams, tokens: &[usize], targets: &[usize]) -> (f64
                     let mut dot: f64 = 0.0f64;
                     let mut j: usize = 0usize;
                     while j < dh {
-                        dot += q_norm[q_off + j] * k_norm[k_off + j];
+                        dot += q_rot[q_off + j] * k_rot[k_off + j];
                         j += 1usize;
                     }
                     let sc = scale * dot;
@@ -587,7 +678,7 @@ pub fn forward(model: &ModelParams, tokens: &[usize], targets: &[usize]) -> (f64
         h = h_out.clone();
 
         layer_caches.push(LayerCache {
-            h_in, q_norm, r_q, k_norm, r_k, v_proj, attn_p, attn_a,
+            h_in, q_norm, r_q, k_norm, r_k, q_rot, k_rot, v_proj, attn_p, attn_a,
             o_norm, r_o, h_mid, r_mid, mlp_u, mlp_v, mlp_act, m_norm, r_m, h_out, r_out,
         });
         l_idx += 1usize;
@@ -645,6 +736,8 @@ pub fn forward(model: &ModelParams, tokens: &[usize], targets: &[usize]) -> (f64
             tokens: tok_copy,
             h0,
             r0,
+            rope_cos,
+            rope_sin,
             layers: layer_caches,
             h_final: h,
             cos_logits,
@@ -790,8 +883,8 @@ pub fn backward_accum(
         linear_bwd_accum(&g_o_raw, &lc.attn_a, &lp.wo, &mut g_a, &mut lg.wo, t_len, d, d);
 
         // 5. Causal cosine attention backward
-        let mut g_q_norm: Vec<f64> = vec![0.0f64; t_len * d];
-        let mut g_k_norm: Vec<f64> = vec![0.0f64; t_len * d];
+        let mut g_q_rot: Vec<f64> = vec![0.0f64; t_len * d];
+        let mut g_k_rot: Vec<f64> = vec![0.0f64; t_len * d];
         let mut g_v_proj: Vec<f64> = vec![0.0f64; t_len * d];
         let mut hd: usize = 0usize;
         while hd < nh {
@@ -830,11 +923,11 @@ pub fn backward_accum(
                     let g_qk = scale * gs;
                     j = 0usize;
                     while j < dh {
-                        let qj = lc.q_norm[q_off + j];
-                        let kj = lc.k_norm[k_off + j];
+                        let qj = lc.q_rot[q_off + j];
+                        let kj = lc.k_rot[k_off + j];
                         qk_dot += qj * kj;
-                        g_q_norm[q_off + j] = g_q_norm[q_off + j] + g_qk * kj;
-                        g_k_norm[k_off + j] = g_k_norm[k_off + j] + g_qk * qj;
+                        g_q_rot[q_off + j] = g_q_rot[q_off + j] + g_qk * kj;
+                        g_k_rot[k_off + j] = g_k_rot[k_off + j] + g_qk * qj;
                         j += 1usize;
                     }
                     g_sqk_h += gs * qk_dot;
@@ -845,6 +938,10 @@ pub fn backward_accum(
             lg.s_qk[hd] = lg.s_qk[hd] + g_sqk_h;
             hd += 1usize;
         }
+
+        // Apply inverse RoPE to get gradients w.r.t. normalized Q and K
+        let g_q_norm = apply_rope_inv_vec(&g_q_rot, t_len, nh, dh, &cache.rope_cos, &cache.rope_sin);
+        let g_k_norm = apply_rope_inv_vec(&g_k_rot, t_len, nh, dh, &cache.rope_cos, &cache.rope_sin);
 
         // Per-head QK L2-norm backward
         let mut g_q_raw: Vec<f64> = vec![0.0f64; t_len * d];
@@ -892,7 +989,6 @@ pub fn backward_accum(
         while j < d {
             let gv = g_h0_raw[pos_off + j];
             grads.w_tok[tok_off + j] = grads.w_tok[tok_off + j] + gv;
-            grads.w_pos[pos_off + j] = grads.w_pos[pos_off + j] + gv;
             j += 1usize;
         }
         t += 1usize;
@@ -955,6 +1051,13 @@ fn newton_schulz_5(u: &[f64], rows: usize, cols: usize) -> Vec<f64> {
             while r2 < q {
                 let mut s: f64 = 0.0f64;
                 let mut k: usize = 0usize;
+                while k + 4usize <= p {
+                    s += x[k * q + r1] * x[k * q + r2]
+                        + x[(k + 1usize) * q + r1] * x[(k + 1usize) * q + r2]
+                        + x[(k + 2usize) * q + r1] * x[(k + 2usize) * q + r2]
+                        + x[(k + 3usize) * q + r1] * x[(k + 3usize) * q + r2];
+                    k += 4usize;
+                }
                 while k < p {
                     s += x[k * q + r1] * x[k * q + r2];
                     k += 1usize;
@@ -972,6 +1075,13 @@ fn newton_schulz_5(u: &[f64], rows: usize, cols: usize) -> Vec<f64> {
             while r2 < q {
                 let mut s: f64 = 0.0f64;
                 let mut k: usize = 0usize;
+                while k + 4usize <= q {
+                    s += g[r1 * q + k] * g[k * q + r2]
+                        + g[r1 * q + k + 1usize] * g[(k + 1usize) * q + r2]
+                        + g[r1 * q + k + 2usize] * g[(k + 2usize) * q + r2]
+                        + g[r1 * q + k + 3usize] * g[(k + 3usize) * q + r2];
+                    k += 4usize;
+                }
                 while k < q {
                     s += g[r1 * q + k] * g[k * q + r2];
                     k += 1usize;
@@ -989,6 +1099,13 @@ fn newton_schulz_5(u: &[f64], rows: usize, cols: usize) -> Vec<f64> {
             while qc < q {
                 let mut acc: f64 = a * x[x_off + qc];
                 let mut k: usize = 0usize;
+                while k + 4usize <= q {
+                    acc += x[x_off + k] * g2[k * q + qc]
+                        + x[x_off + k + 1usize] * g2[(k + 1usize) * q + qc]
+                        + x[x_off + k + 2usize] * g2[(k + 2usize) * q + qc]
+                        + x[x_off + k + 3usize] * g2[(k + 3usize) * q + qc];
+                    k += 4usize;
+                }
                 while k < q {
                     acc += x[x_off + k] * g2[k * q + qc];
                     k += 1usize;
@@ -1104,9 +1221,6 @@ pub fn optimizer_step(
     adamw_update_vec(&mut model.w_tok, &grads.w_tok, &mut opt.m_wtok, &mut opt.v_wtok, lr_adam, beta1, beta2, bc1, bc2, 0.0f64);
     normalize_matrix_rows(&mut model.w_tok, v_sz, d);
 
-    adamw_update_vec(&mut model.w_pos, &grads.w_pos, &mut opt.m_wpos, &mut opt.v_wpos, lr_adam, beta1, beta2, bc1, bc2, 0.0f64);
-    normalize_matrix_rows(&mut model.w_pos, max_t, d);
-
     adamw_update_vec(&mut model.w_out, &grads.w_out, &mut opt.m_wout, &mut opt.v_wout, lr_adam, beta1, beta2, bc1, bc2, 0.0f64);
     normalize_matrix_rows(&mut model.w_out, v_sz, d);
 
@@ -1203,8 +1317,8 @@ pub fn predict_next_greedy(model: &ModelParams, tokens: &[usize]) -> usize {
 /// Serialize ModelParams to compact binary format (f32 weights for small disk footprint).
 pub fn serialize_model(model: &ModelParams) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
-    // Magic "LKJM" = 0x4d4a4b4c
-    math::push_u32_le(&mut out, 0x4d4a_4b4cu32);
+    // Magic "LKJ2" = 0x324a4b4c
+    math::push_u32_le(&mut out, 0x324a_4b4cu32);
     math::push_u32_le(&mut out, model.cfg.vocab_size as u32);
     math::push_u32_le(&mut out, model.cfg.d_model as u32);
     math::push_u32_le(&mut out, model.cfg.n_layers as u32);
@@ -1214,7 +1328,6 @@ pub fn serialize_model(model: &ModelParams) -> Vec<u8> {
     math::push_f32_le(&mut out, model.s_z as f32);
 
     push_f64_slice_as_f32(&mut out, &model.w_tok);
-    push_f64_slice_as_f32(&mut out, &model.w_pos);
     push_f64_slice_as_f32(&mut out, &model.w_out);
     let mut l: usize = 0usize;
     while l < model.cfg.n_layers {
@@ -1255,7 +1368,7 @@ fn read_f32_slice_as_f64(bytes: &[u8], off: &mut usize, count: usize) -> Vec<f64
 
 pub fn deserialize_model(bytes: &[u8]) -> ModelParams {
     let magic = math::read_u32_le(bytes, 0usize);
-    assert!(magic == 0x4d4a_4b4cu32, "invalid checkpoint magic");
+    assert!(magic == 0x324a_4b4cu32, "invalid checkpoint magic");
     let cfg = ModelConfig {
         vocab_size: math::read_u32_le(bytes, 4usize) as usize,
         d_model: math::read_u32_le(bytes, 8usize) as usize,
@@ -1271,7 +1384,6 @@ pub fn deserialize_model(bytes: &[u8]) -> ModelParams {
     let nh = cfg.n_heads;
 
     let w_tok = read_f32_slice_as_f64(bytes, &mut off, cfg.vocab_size * d);
-    let w_pos = read_f32_slice_as_f64(bytes, &mut off, cfg.max_seq_len * d);
     let w_out = read_f32_slice_as_f64(bytes, &mut off, cfg.vocab_size * d);
 
     let mut layers: Vec<LayerParams> = Vec::new();
@@ -1290,5 +1402,5 @@ pub fn deserialize_model(bytes: &[u8]) -> ModelParams {
         layers.push(LayerParams { wq, wk, wv, wo, s_qk, alpha_attn, wu, wv_mlp, wd, alpha_mlp });
         l += 1usize;
     }
-    ModelParams { cfg, w_tok, w_pos, layers, w_out, s_z }
+    ModelParams { cfg, w_tok, layers, w_out, s_z }
 }
